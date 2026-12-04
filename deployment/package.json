@@ -1,0 +1,9 @@
+{
+  "name": "progulki-acp-agents",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.12.1",
+    "@google/gemini-cli": "0.71.1"
+  }
+}

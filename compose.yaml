@@ -1,0 +1,21 @@
+services:
+  progulki:
+    build: .
+    init: true
+    read_only: true
+    ports:
+      - "127.0.0.1:4310:4310"
+    volumes:
+      - data:/var/lib/progulki
+    tmpfs:
+      - /tmp:mode=1777
+    environment:
+      PROGULKI_CMS_WRITE: "${PROGULKI_CMS_WRITE:-}"
+      PROGULKI_PHOTO_FILE_TYPE: "${PROGULKI_PHOTO_FILE_TYPE:-}"
+      # Провайдер по API-токену: адрес, модель и ключ можно также задать в интерфейсе.
+      PROGULKI_API_BASE: "${PROGULKI_API_BASE:-}"
+      PROGULKI_API_MODEL: "${PROGULKI_API_MODEL:-}"
+      PROGULKI_API_KEY: "${PROGULKI_API_KEY:-}"
+
+volumes:
+  data:

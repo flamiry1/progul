@@ -1,0 +1,35 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const net = require('node:net');
+const token = fs.readFileSync('/run/secrets/progulki_codex_bridge', 'utf8').trim();
+const socket = net.connect({ host: 'host.docker.internal', port: 4311 });
+let accepted = false;
+let greeting = '';
+socket.setTimeout(10_000, () => socket.destroy(new Error('Тайм-аут моста Codex на Mac')));
+socket.once('connect', () => socket.write('progulki-acp/1 ' + token + '\n'));
+socket.on('data', function handshake(chunk) {
+  greeting += chunk.toString('latin1');
+  const end = greeting.indexOf('\n');
+  if (end < 0 && greeting.length < 256) return;
+  if (end < 0 || greeting.slice(0, end) !== 'OK') {
+    socket.destroy(new Error('Мост Codex на Mac отклонил подключение'));
+    return;
+  }
+  accepted = true;
+  socket.setTimeout(0);
+  socket.removeListener('data', handshake);
+  process.stdout.write(Buffer.from(greeting.slice(end + 1), 'latin1'));
+  socket.pipe(process.stdout, { end: false });
+  process.stdin.pipe(socket);
+});
+socket.on('error', (error) => {
+  process.stderr.write('Codex на Mac: ' + error.message + '\n');
+  process.exitCode = 1;
+});
+socket.on('close', () => {
+  process.stdin.unpipe(socket);
+  process.stdin.pause();
+  if (!accepted) process.exitCode = 1;
+});

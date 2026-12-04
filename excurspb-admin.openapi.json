@@ -1,0 +1,3948 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Прогулки — административное API программ, статей и фотографий",
+    "version": "2026-11-30",
+    "description": "Снимок контрактов интерфейса. Чтение подтверждено в Safari и на выбранных запросах напрямую с Mac по HTTPS и HTTP Basic. Обновление комментария №2748 проверено в браузере с восстановлением исходного значения. Операции, известные по клиентскому коду, помечены отдельно."
+  },
+  "servers": [
+    {
+      "url": "https://excurspb.ru"
+    }
+  ],
+  "x-admin-bundle": {
+    "path": "/asset/main-admin-CIM_mckO.js",
+    "sha256": "27b48947be586d6a3cc66b71a463bd4ac7d410466bd6f3342066e9d65e34e8db"
+  },
+  "paths": {
+    "/ajax/admin-old/entity/excursion/list/": {
+      "post": {
+        "operationId": "listExcursions",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Получить список экскурсий",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "description": "В наблюдении загружен весь список. Поиск по названию и страницы по 30 строк формирует клиент.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExcursionListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/excursion/{id}/get/": {
+      "post": {
+        "operationId": "getExcursion",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Получить карточку экскурсии",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "description": "Поля карточки и справочников описаны по образцу. Обязательность отдельных полей сервером не проверялась.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExcursionDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExcursionDetailResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/excursion/default/": {
+      "post": {
+        "operationId": "getDefaultExcursion",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Получить форму по умолчанию для экскурсии",
+        "x-semantic-operation": "read",
+        "x-evidence": "client-source",
+        "description": "Клиент ожидает success, entity и joinEntities. Совпадение полей entity с карточкой не проверено.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExcursionDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "entity": {
+                      "type": "object"
+                    },
+                    "joinEntities": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/excursion/create/": {
+      "post": {
+        "operationId": "createExcursion",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Создать экскурсию",
+        "x-semantic-operation": "write",
+        "x-evidence": "client-source",
+        "description": "Клиент использует success и id новой записи. Ошибки и серверные правила валидации не проверены.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Верхний уровень содержит объект формы entity без обёртки. Схема записи сервером не подтверждена.",
+                "x-observed-read-model": {
+                  "$ref": "#/components/schemas/ExcursionEntity"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "id": {}
+                  },
+                  "required": [
+                    "success"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/excursion/update/": {
+      "post": {
+        "operationId": "updateExcursion",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Обновить экскурсию",
+        "x-semantic-operation": "write",
+        "x-evidence": "observed",
+        "description": "На карточке №2748 проверены добавление, изменение и очистка поля comment. Передавался полный объект entity с изменением только comment. После каждого запроса выполнено повторное чтение. Все три ответа HTTP 200, {\"success\":true}. Полная схема записи и ошибки сервера не проверялись.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Проверенный запрос содержит полный объект entity на верхнем уровне, id=2748 и новое строковое значение comment. Остальные поля переданы из свежего чтения. Частичное обновление не проверено.",
+                "x-observed-read-model": {
+                  "$ref": "#/components/schemas/ExcursionEntity"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Наблюдавшийся успешный ответ при изменении комментария №2748.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "success"
+                  ]
+                },
+                "example": {
+                  "success": true
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Формат ошибок не проверялся."
+          }
+        },
+        "x-tested-scope": {
+          "entityId": 2748,
+          "fields": [
+            "comment"
+          ],
+          "operations": [
+            "set-empty-comment",
+            "replace-comment",
+            "clear-comment"
+          ],
+          "finalEntityFieldCount": 42,
+          "finalDifferences": [],
+          "authorization": "Только комментарий карточки №2748"
+        },
+        "x-photo-attachment-input": {
+          "$ref": "#/components/schemas/ExcursionPhotosUpdateRequest"
+        },
+        "x-photo-client-check": {
+          "evidence": "original-handlers-with-mocked-transport",
+          "excursionId": 2748,
+          "checks": [
+            "remove locally then save remaining IDs",
+            "save reordered array and visibility flag"
+          ],
+          "networkWrites": 0,
+          "serverAcceptance": "unverified for photosId"
+        }
+      }
+    },
+    "/ajax/admin-old/entity/excursion/{id}/delete/": {
+      "post": {
+        "operationId": "deleteExcursion",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Удалить экскурсию",
+        "x-semantic-operation": "write",
+        "x-evidence": "client-source",
+        "description": "Клиент проверяет истинность разобранного JSON. Формат успешного ответа и ошибки не подтверждены.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin/entity-site-url/excursion/{id}/": {
+      "post": {
+        "operationId": "getExcursionSiteUrl",
+        "tags": [
+          "Справочники"
+        ],
+        "summary": "Получить адрес страницы экскурсии",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "data": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/tour/list/": {
+      "post": {
+        "operationId": "listTours",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Получить список туров",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "description": "В наблюдении загружен весь список. Поиск по названию и страницы по 30 строк формирует клиент.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TourListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/tour/{id}/get/": {
+      "post": {
+        "operationId": "getTour",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Получить карточку тура",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "description": "Поля карточки и справочников описаны по образцу. Обязательность отдельных полей сервером не проверялась.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TourDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TourDetailResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/tour/default/": {
+      "post": {
+        "operationId": "getDefaultTour",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Получить форму по умолчанию для тура",
+        "x-semantic-operation": "read",
+        "x-evidence": "client-source",
+        "description": "Клиент ожидает success, entity и joinEntities. Совпадение полей entity с карточкой не проверено.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TourDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "entity": {
+                      "type": "object"
+                    },
+                    "joinEntities": {
+                      "type": "object"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/tour/create/": {
+      "post": {
+        "operationId": "createTour",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Создать тур",
+        "x-semantic-operation": "write",
+        "x-evidence": "client-source",
+        "description": "Клиент использует success и id новой записи. Ошибки и серверные правила валидации не проверены.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Верхний уровень содержит объект формы entity без обёртки. Схема записи сервером не подтверждена.",
+                "x-observed-read-model": {
+                  "$ref": "#/components/schemas/TourEntity"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "id": {}
+                  },
+                  "required": [
+                    "success"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/tour/update/": {
+      "post": {
+        "operationId": "updateTour",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Обновить тур",
+        "x-semantic-operation": "write",
+        "x-evidence": "client-source",
+        "description": "Клиент проверяет истинность разобранного JSON. Формат успешного ответа и ошибки не подтверждены.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Верхний уровень содержит объект формы entity без обёртки. Схема записи сервером не подтверждена.",
+                "x-observed-read-model": {
+                  "$ref": "#/components/schemas/TourEntity"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/tour/{id}/delete/": {
+      "post": {
+        "operationId": "deleteTour",
+        "tags": [
+          "Карточка и список"
+        ],
+        "summary": "Удалить тур",
+        "x-semantic-operation": "write",
+        "x-evidence": "client-source",
+        "description": "Клиент проверяет истинность разобранного JSON. Формат успешного ответа и ошибки не подтверждены.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Серверный статус и полная схема ответа не проверялись.",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin/entity-site-url/tour/{id}/": {
+      "post": {
+        "operationId": "getTourSiteUrl",
+        "tags": [
+          "Справочники"
+        ],
+        "summary": "Получить адрес страницы тура",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "data": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin/joined-entity/tags-grouped/": {
+      "get": {
+        "operationId": "getGroupedTags",
+        "tags": [
+          "Справочники"
+        ],
+        "summary": "Загрузить группы тегов",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupedTagResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin/custom-request/": {
+      "post": {
+        "operationId": "getPageOptions",
+        "tags": [
+          "Справочники"
+        ],
+        "summary": "Загрузить страницы для выбора категории",
+        "x-semantic-operation": "read",
+        "x-evidence": "observed",
+        "description": "Только для показанной комбинации model=page и action=get. Тело содержит JSON в тексте с Content-Type text/plain;charset=UTF-8. Операция в этой спецификации ограничена указанным телом, другие действия маршрута описаны отдельно.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "text/plain": {
+              "schema": {
+                "type": "string",
+                "example": "{\"model\":\"page\",\"action\":\"get\",\"params\":null}",
+                "const": "{\"model\":\"page\",\"action\":\"get\",\"params\":null}"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ из наблюдения.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageOptionsResponse"
+                }
+              }
+            }
+          }
+        },
+        "x-decoded-request-body": {
+          "model": "page",
+          "action": "get",
+          "params": null
+        },
+        "x-other-client-actions": [
+          {
+            "semanticOperation": "write",
+            "evidence": "client-source",
+            "description": "Обновление страницы категории для карточки. Запрос не отправлялся.",
+            "decodedRequestBody": {
+              "model": "entity",
+              "action": "update",
+              "params": {
+                "entityType": "tour",
+                "entityId": 1
+              }
+            },
+            "entityTypes": [
+              "excursion",
+              "tour"
+            ]
+          },
+          {
+            "semanticOperation": "write",
+            "evidence": "client-source",
+            "description": "Загрузка из общего компонента галереи через multipart. Поле data содержит JSON. Имя поля с файлом и ответ сервера не проверялись.",
+            "multipartData": {
+              "model": "photo",
+              "action": "upload-photo"
+            }
+          }
+        ],
+        "x-photo-gallery-read": {
+          "evidence": "observed",
+          "decodedRequestBody": {
+            "model": "photo",
+            "action": "get",
+            "params": {
+              "pagination": {
+                "page": 1,
+                "limit": 10
+              },
+              "orderBy": "id",
+              "where": {
+                "id": {
+                  "ne": [
+                    119297,
+                    119296,
+                    119295,
+                    119294
+                  ]
+                }
+              }
+            }
+          },
+          "description": "Пагинация проверена прямым запросом с limit=1. Пример с where.id.ne взят из кода, серверные фильтры отдельно не проверялись. Ответ относится к выборке фото, а не к getPageOptions.",
+          "semanticOperation": "read",
+          "contentType": "text/plain;charset=UTF-8",
+          "observedRequestBody": {
+            "model": "photo",
+            "action": "get",
+            "params": {
+              "pagination": {
+                "page": 1,
+                "limit": 1
+              },
+              "orderBy": "id"
+            }
+          },
+          "status": 200,
+          "responseSchema": {
+            "$ref": "#/components/schemas/PhotoGalleryListResponse"
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/photo/{id}/get/": {
+      "post": {
+        "operationId": "getPhoto",
+        "summary": "Прочитать запись фотографии",
+        "tags": [
+          "Фотографии"
+        ],
+        "x-evidence": "observed",
+        "x-semantic-operation": "read",
+        "x-tested-scope": {
+          "excursionId": 2748,
+          "photoId": 119297
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "joinEntities": {
+                    "type": "array",
+                    "items": {}
+                  }
+                }
+              },
+              "example": {
+                "joinEntities": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Успешный ответ чтения привязанного к №2748 фото.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PhotoDetailResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/photo/update/": {
+      "post": {
+        "operationId": "updatePhoto",
+        "summary": "Изменить метаданные записи фото",
+        "description": "Обработчик №2748 отправляет editedPhoto целиком. Это запись фото с собственным ID. Сохранение выполняется кнопкой в модальном окне.",
+        "tags": [
+          "Фотографии"
+        ],
+        "x-evidence": "client-source",
+        "x-semantic-operation": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GalleryPhoto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Запись на сервере в исследовании фотографий не выполнялась. Клиент ожидает JSON с success."
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/photo/create/": {
+      "post": {
+        "operationId": "createPhoto",
+        "summary": "Создать запись фото для загруженного файла",
+        "description": "После загрузки файла клиент отправляет {src: url}, ожидает success и id, затем читает photo/{id}/get/. Привязка к экскурсии через photosId или к статье через photoId сохраняется отдельным запросом.",
+        "tags": [
+          "Фотографии"
+        ],
+        "x-evidence": "client-source",
+        "x-semantic-operation": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "src"
+                ],
+                "properties": {
+                  "src": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Запись на сервере в исследовании фотографий не выполнялась. Клиент ожидает JSON с success."
+          }
+        }
+      }
+    },
+    "/ajax/admin/upload/{fileType}/photos/": {
+      "post": {
+        "operationId": "uploadPhotoFile",
+        "tags": [
+          "Фотографии"
+        ],
+        "summary": "Загрузить файл перед созданием записи фото",
+        "x-evidence": "client-source",
+        "x-semantic-operation": "write",
+        "description": "Шаблон post-action FileUploader. Ключ file подтверждён DOM. Обработчик ожидает массив ответа, где первый элемент содержит success и url. Значение fileType требует проверки: в текущем bundle написано defaults:\"img\" вместо default, родитель не передаёт fileType. Реальный запрос загрузки не выполнялся.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "fileType",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Клиент ожидает массив. Фактический статус и ответ загрузки не проверены.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "success": {
+                        "type": "boolean"
+                      },
+                      "url": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/page/list/": {
+      "post": {
+        "operationId": "listPages",
+        "summary": "Получить список страниц",
+        "description": "Список общий. Интерфейс статей отбирает pageTypeId=2 и добавляет родительские страницы. Сетевой вызов наблюдался в Safari. Прямой вызов с HTTP Basic не завершился успешно.",
+        "tags": [
+          "Статьи"
+        ],
+        "x-evidence": "observed",
+        "x-semantic-operation": "read",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Наблюдавшийся успешный ответ.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "entities": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "pageTypeId": {
+                            "type": "integer"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "parentPageId": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "entities"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/page/default/": {
+      "post": {
+        "operationId": "getDefaultPage",
+        "summary": "Получить начальные значения страницы",
+        "description": "Без справочников отправляется {\"joinEntities\":[]}. У начального объекта pageTypeId=3, isActive=true.",
+        "tags": [
+          "Статьи"
+        ],
+        "x-evidence": "observed",
+        "x-semantic-operation": "read",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Наблюдавшийся успешный ответ.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDetailResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/page/{id}/get/": {
+      "post": {
+        "operationId": "getPage",
+        "summary": "Получить страницу",
+        "description": "Проверено на статье №1116 без справочников и с {\"joinEntities\":{\"author\":[],\"faq\":[]}}.",
+        "tags": [
+          "Статьи"
+        ],
+        "x-evidence": "observed",
+        "x-semantic-operation": "read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageDetailRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Наблюдавшийся успешный ответ.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDetailResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin/entity-site-url/page/{id}/": {
+      "post": {
+        "operationId": "getPageSiteUrl",
+        "summary": "Получить публичный адрес страницы",
+        "description": "Проверено на опубликованной статье №1116.",
+        "tags": [
+          "Статьи"
+        ],
+        "x-evidence": "observed",
+        "x-semantic-operation": "read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Наблюдавшийся успешный ответ.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "data": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "success",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin-old/entity/page/create/": {
+      "post": {
+        "operationId": "createPage",
+        "summary": "Создать страницу или статью",
+        "description": "Интерфейс проверяет название и подставляет тип из маршрута. Для черновика приложение должно явно отправить pageTypeId=2 и isActive=false, затем перечитать запись. Локальная проверка черновика указана в x-app-draft-request-schema.",
+        "tags": [
+          "Статьи"
+        ],
+        "x-evidence": "client-source",
+        "x-semantic-operation": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageWriteObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Формат по клиентскому коду. Серверный ответ не проверялся.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-app-draft-request-schema": {
+          "$ref": "#/components/schemas/ArticleDraftRequest"
+        }
+      }
+    },
+    "/ajax/admin-old/entity/page/update/": {
+      "post": {
+        "operationId": "updatePage",
+        "summary": "Сохранить страницу или статью",
+        "description": "Клиент отправляет объект страницы с ID. Приём частичного объекта и формат ответа сервера не проверялись.",
+        "tags": [
+          "Статьи"
+        ],
+        "x-evidence": "client-source",
+        "x-semantic-operation": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PageWriteObject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Формат по клиентскому коду. Серверный ответ не проверялся.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ajax/admin/upload/{fileType}/photo/": {
+      "post": {
+        "operationId": "uploadPageCoverFile",
+        "tags": [
+          "Статьи",
+          "Фотографии"
+        ],
+        "summary": "Загрузить файл обложки для страницы",
+        "x-evidence": "client-source",
+        "x-semantic-operation": "write",
+        "description": "В редакторе страницы uploadSection равен photo. Значение fileType и ответ требуют проверки. По полученному URL клиент создаёт запись photo и привязывает её через photoId страницы. В загрузчике указано defaults:\"img\", а редактор обложки не передаёт fileType.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "fileType",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "default": {
+            "description": "Клиент ожидает массив. Фактический статус и ответ загрузки не проверены.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "success": {
+                        "type": "boolean"
+                      },
+                      "url": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "EmptyBody": {
+        "type": "object",
+        "example": {}
+      },
+      "ExcursionListItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "sort": {
+            "type": "integer"
+          },
+          "excursionTypeId": {
+            "type": "integer"
+          },
+          "excursionType": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "isActive": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "tabName": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "sort": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        "required": [
+          "excursionType",
+          "excursionTypeId",
+          "id",
+          "isActive",
+          "name",
+          "sort"
+        ]
+      },
+      "ExcursionListResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "entities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExcursionListItem"
+            }
+          }
+        },
+        "required": [
+          "success",
+          "entities"
+        ]
+      },
+      "ExcursionEntity": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "isArchive": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "age": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "description": "Возраст из списка 1–100 в интерфейсе."
+            }
+          },
+          "sort": {
+            "type": "integer"
+          },
+          "priceFrom": {
+            "type": "integer"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "reviewSetId": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "cardTagSetId": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "seo": {
+            "type": "object",
+            "properties": {
+              "h1": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "keywords": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "titleBreadcrumbs": {
+                "type": "string"
+              }
+            }
+          },
+          "photosId": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isShowOnPage": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "routesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "excursionTypeId": {
+            "type": "integer"
+          },
+          "scheduleTypeExcursionId": {
+            "type": "integer"
+          },
+          "pageId": {
+            "type": "integer"
+          },
+          "pagesAdditionalId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "isShowInPopular": {
+            "type": "boolean"
+          },
+          "faqsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "servicesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "servicesPayAdditionalId": {
+            "type": "array",
+            "items": {}
+          },
+          "tagsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "paymentTypesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "conditionsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "languagesId": {
+            "type": "array",
+            "items": {}
+          },
+          "tagsCloudBottom": {
+            "type": "array",
+            "items": {}
+          },
+          "isEnableOnlinePay": {
+            "type": "boolean"
+          },
+          "sightsId": {
+            "type": "array",
+            "items": {}
+          },
+          "productCard": {
+            "type": "string"
+          },
+          "oldPrice": {
+            "type": "integer"
+          },
+          "video": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "isShowUniversalForm": {
+            "type": "boolean"
+          },
+          "excursionType": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "isActive": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "tabName": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "sort": {
+                "type": "integer"
+              }
+            }
+          },
+          "typesRelationId": {
+            "type": "object",
+            "properties": {
+              "main": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "corp": {
+                "type": "integer"
+              },
+              "school": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "vip": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              }
+            }
+          },
+          "typesRelation": {
+            "type": "object",
+            "properties": {
+              "main": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "corp": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "school": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "vip": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              }
+            }
+          },
+          "page": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "isActive": {
+                "type": "boolean"
+              },
+              "isMain": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "anons": {
+                "type": "string"
+              },
+              "contentTop": {
+                "type": "string"
+              },
+              "contentBottom": {
+                "type": "string"
+              },
+              "sort": {
+                "type": "integer"
+              },
+              "isShowInMenu": {
+                "type": "boolean"
+              },
+              "isShowEvents": {
+                "type": "boolean"
+              },
+              "isShowSort": {
+                "type": "boolean"
+              },
+              "isShowUtp": {
+                "type": "boolean"
+              },
+              "isShowTravelGuide": {
+                "type": "boolean"
+              },
+              "sortDefault": {
+                "type": "integer"
+              },
+              "cardTagSetId": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "seo": {
+                "type": "object",
+                "properties": {
+                  "h1": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "keywords": {
+                    "type": "string"
+                  },
+                  "titleMenu": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "titleBreadcrumbs": {
+                    "type": "string"
+                  }
+                }
+              },
+              "photosId": {
+                "type": "array",
+                "items": {}
+              },
+              "articlesId": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "sightsId": {
+                "type": "array",
+                "items": {}
+              },
+              "parentPageId": {
+                "type": "integer"
+              },
+              "pageTypeId": {
+                "type": "integer"
+              },
+              "filterSetId": {
+                "type": "integer"
+              },
+              "advantagesSetId": {
+                "type": "integer"
+              },
+              "authorId": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "date": {
+                "type": "string"
+              },
+              "photoId": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "tagsCloudTop": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "link": {
+                      "type": "string"
+                    },
+                    "sort": {
+                      "type": "integer"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "targetId": {
+                      "type": "integer"
+                    },
+                    "targetType": {
+                      "type": "integer"
+                    },
+                    "titleOriginal": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "tagsCloudBottom": {
+                "type": "array",
+                "items": {}
+              },
+              "articlesLinkedId": {
+                "type": "array",
+                "items": {}
+              },
+              "styles": {
+                "type": "string"
+              },
+              "alternativeUrl": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "utpSetId": {
+                "type": "integer"
+              },
+              "isShowUniversalForm": {
+                "type": "boolean"
+              },
+              "faqsId": {
+                "type": "array",
+                "items": {}
+              }
+            }
+          },
+          "photos": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "src": {
+                  "type": "string"
+                },
+                "meta": {
+                  "type": "object",
+                  "properties": {
+                    "alt": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "uploader": {
+                      "type": "string"
+                    },
+                    "sourcePublic": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "isShowOnPage": {
+                  "type": "boolean"
+                },
+                "srcBig": {
+                  "type": "string"
+                },
+                "srcSmall": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "duration": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "extraPay": {
+                  "type": "string"
+                },
+                "guideId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "addressStartId": {
+                  "type": "integer"
+                },
+                "addressEndId": {
+                  "type": "integer"
+                },
+                "schedulesId": {
+                  "type": "array",
+                  "items": {}
+                },
+                "type": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "pagesAdditional": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "isMain": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "anons": {
+                  "type": "string"
+                },
+                "contentTop": {
+                  "type": "string"
+                },
+                "contentBottom": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "isShowInMenu": {
+                  "type": "boolean"
+                },
+                "isShowEvents": {
+                  "type": "boolean"
+                },
+                "isShowSort": {
+                  "type": "boolean"
+                },
+                "isShowUtp": {
+                  "type": "boolean"
+                },
+                "isShowTravelGuide": {
+                  "type": "boolean"
+                },
+                "sortDefault": {
+                  "type": "integer"
+                },
+                "cardTagSetId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "seo": {
+                  "type": "object",
+                  "properties": {
+                    "h1": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "keywords": {
+                      "type": "string"
+                    },
+                    "titleMenu": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "titleBreadcrumbs": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "photosId": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "isShowOnPage": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                },
+                "articlesId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "sightsId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "parentPageId": {
+                  "type": "integer"
+                },
+                "pageTypeId": {
+                  "type": "integer"
+                },
+                "filterSetId": {
+                  "type": "integer"
+                },
+                "advantagesSetId": {
+                  "type": "integer"
+                },
+                "authorId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "date": {
+                  "type": "string"
+                },
+                "photoId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "tagsCloudTop": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "link": {
+                        "type": "string"
+                      },
+                      "sort": {
+                        "type": "integer"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "targetId": {
+                        "type": "integer"
+                      },
+                      "targetType": {
+                        "type": "integer"
+                      },
+                      "titleOriginal": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "tagsCloudBottom": {
+                  "type": "array",
+                  "items": {}
+                },
+                "articlesLinkedId": {
+                  "type": "array",
+                  "items": {}
+                },
+                "styles": {
+                  "type": "string"
+                },
+                "alternativeUrl": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "utpSetId": {
+                  "type": "integer"
+                },
+                "isShowUniversalForm": {
+                  "type": "boolean"
+                },
+                "faqsId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ExcursionJoins": {
+        "type": "object",
+        "properties": {
+          "excursionType": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "tabName": {
+                  "type": "string"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "scheduleTypeExcursion": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "faq": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "isDefault": {
+                  "type": "boolean"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "service": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "paymentType": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "inFooter": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "icon": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "condition": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "icon": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "language": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "cardTagSet": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "ExcursionDetailResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "entity": {
+            "$ref": "#/components/schemas/ExcursionEntity"
+          },
+          "joinEntities": {
+            "$ref": "#/components/schemas/ExcursionJoins"
+          }
+        },
+        "required": [
+          "success",
+          "entity",
+          "joinEntities"
+        ]
+      },
+      "ExcursionDetailRequest": {
+        "type": "object",
+        "properties": {
+          "joinEntities": {
+            "type": "object",
+            "properties": {
+              "excursionType": {
+                "type": "array",
+                "items": {}
+              },
+              "scheduleTypeExcursion": {
+                "type": "array",
+                "items": {}
+              },
+              "faq": {
+                "type": "array",
+                "items": {}
+              },
+              "service": {
+                "type": "array",
+                "items": {}
+              },
+              "paymentType": {
+                "type": "array",
+                "items": {}
+              },
+              "condition": {
+                "type": "array",
+                "items": {}
+              },
+              "language": {
+                "type": "array",
+                "items": {}
+              },
+              "cardTagSet": {
+                "type": "array",
+                "items": {}
+              }
+            }
+          }
+        },
+        "required": [
+          "joinEntities"
+        ],
+        "example": {
+          "joinEntities": {
+            "excursionType": [],
+            "scheduleTypeExcursion": [],
+            "faq": [],
+            "service": [],
+            "paymentType": [],
+            "condition": [],
+            "language": [],
+            "cardTagSet": []
+          }
+        }
+      },
+      "TourListItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "sort": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "isActive",
+          "name",
+          "sort"
+        ]
+      },
+      "TourListResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "entities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TourListItem"
+            }
+          }
+        },
+        "required": [
+          "success",
+          "entities"
+        ]
+      },
+      "TourEntity": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "isArchive": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "programByDays": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "description": "HTML для дня программы по модели клиента."
+            }
+          },
+          "extraPay": {
+            "type": "string"
+          },
+          "programFile": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "age": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "description": "Возраст из списка 1–100 в интерфейсе."
+            }
+          },
+          "sort": {
+            "type": "integer"
+          },
+          "duration": {
+            "type": "string"
+          },
+          "priceFrom": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "comment": {
+            "type": "string"
+          },
+          "placesMsg": {
+            "type": "string"
+          },
+          "cardTagSetId": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "seo": {
+            "type": "object",
+            "properties": {
+              "h1": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "keywords": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "titleBreadcrumbs": {
+                "type": "string"
+              }
+            }
+          },
+          "currencyId": {
+            "type": "integer"
+          },
+          "scheduleTypeTourId": {
+            "type": "integer"
+          },
+          "guideId": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "photosId": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isShowOnPage": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "pageId": {
+            "type": "integer"
+          },
+          "pagesAdditionalId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "faqsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "servicesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "servicesPayAdditionalId": {
+            "type": "array",
+            "items": {}
+          },
+          "tagsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "paymentTypesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "conditionsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "schedulesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "tagsCloudBottom": {
+            "type": "array",
+            "items": {}
+          },
+          "isEnableOnlinePay": {
+            "type": "boolean"
+          },
+          "sightsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "productCard": {
+            "type": "string"
+          },
+          "oldPrice": {
+            "type": "integer"
+          },
+          "video": {
+            "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+          },
+          "isShowUniversalForm": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "isActive": {
+                "type": "boolean"
+              },
+              "isMain": {
+                "type": "boolean"
+              },
+              "name": {
+                "type": "string"
+              },
+              "alias": {
+                "type": "string"
+              },
+              "anons": {
+                "type": "string"
+              },
+              "contentTop": {
+                "type": "string"
+              },
+              "contentBottom": {
+                "type": "string"
+              },
+              "sort": {
+                "type": "integer"
+              },
+              "isShowInMenu": {
+                "type": "boolean"
+              },
+              "isShowEvents": {
+                "type": "boolean"
+              },
+              "isShowSort": {
+                "type": "boolean"
+              },
+              "isShowUtp": {
+                "type": "boolean"
+              },
+              "isShowTravelGuide": {
+                "type": "boolean"
+              },
+              "sortDefault": {
+                "type": "integer"
+              },
+              "cardTagSetId": {
+                "type": "integer"
+              },
+              "seo": {
+                "type": "object",
+                "properties": {
+                  "h1": {
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "keywords": {
+                    "type": "string"
+                  },
+                  "titleMenu": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "titleBreadcrumbs": {
+                    "type": "string"
+                  }
+                }
+              },
+              "photosId": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "integer"
+                    },
+                    "isShowOnPage": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "articlesId": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "sightsId": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              },
+              "parentPageId": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "pageTypeId": {
+                "type": "integer"
+              },
+              "filterSetId": {
+                "type": "integer"
+              },
+              "advantagesSetId": {
+                "type": "integer"
+              },
+              "authorId": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "date": {
+                "type": "string"
+              },
+              "photoId": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "tagsCloudTop": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "link": {
+                      "type": "string"
+                    },
+                    "sort": {
+                      "type": "integer"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "targetId": {
+                      "type": "integer"
+                    },
+                    "targetType": {
+                      "type": "integer"
+                    },
+                    "titleOriginal": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "tagsCloudBottom": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "link": {
+                      "type": "string"
+                    },
+                    "sort": {
+                      "type": "integer"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "targetId": {
+                      "type": "integer"
+                    },
+                    "targetType": {
+                      "type": "integer"
+                    },
+                    "titleOriginal": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "articlesLinkedId": {
+                "type": "array",
+                "items": {}
+              },
+              "styles": {
+                "type": "string"
+              },
+              "alternativeUrl": {
+                "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+              },
+              "utpSetId": {
+                "type": "integer"
+              },
+              "isShowUniversalForm": {
+                "type": "boolean"
+              },
+              "faqsId": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "photos": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "src": {
+                  "type": "string"
+                },
+                "meta": {
+                  "type": "object",
+                  "properties": {
+                    "alt": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "source": {
+                      "type": "string"
+                    },
+                    "uploader": {
+                      "type": "string"
+                    },
+                    "sourcePublic": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "isShowOnPage": {
+                  "type": "boolean"
+                },
+                "srcBig": {
+                  "type": "string"
+                },
+                "srcSmall": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "daysAmount": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "priceCategoriesId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "dates": {
+                  "type": "array",
+                  "items": {}
+                },
+                "prices": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "hotelId": {
+                        "type": "integer"
+                      },
+                      "periods": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "rooms": {
+                              "type": "array",
+                              "items": {
+                                "type": "object"
+                              }
+                            },
+                            "dateStart": {
+                              "type": "string"
+                            },
+                            "dateEnd": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "pagesAdditional": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "isMain": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "anons": {
+                  "type": "string"
+                },
+                "contentTop": {
+                  "type": "string"
+                },
+                "contentBottom": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "isShowInMenu": {
+                  "type": "boolean"
+                },
+                "isShowEvents": {
+                  "type": "boolean"
+                },
+                "isShowSort": {
+                  "type": "boolean"
+                },
+                "isShowUtp": {
+                  "type": "boolean"
+                },
+                "isShowTravelGuide": {
+                  "type": "boolean"
+                },
+                "sortDefault": {
+                  "type": "integer"
+                },
+                "cardTagSetId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "seo": {
+                  "type": "object",
+                  "properties": {
+                    "h1": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    },
+                    "keywords": {
+                      "type": "string"
+                    },
+                    "titleMenu": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": "string"
+                    },
+                    "titleBreadcrumbs": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "photosId": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "integer"
+                      },
+                      "isShowOnPage": {
+                        "type": "boolean"
+                      }
+                    }
+                  }
+                },
+                "articlesId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "sightsId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "parentPageId": {
+                  "type": "integer"
+                },
+                "pageTypeId": {
+                  "type": "integer"
+                },
+                "filterSetId": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "advantagesSetId": {
+                  "type": "integer"
+                },
+                "authorId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "date": {
+                  "type": "string"
+                },
+                "photoId": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "tagsCloudTop": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "link": {
+                        "type": "string"
+                      },
+                      "sort": {
+                        "type": "integer"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "targetId": {
+                        "type": "integer"
+                      },
+                      "targetType": {
+                        "type": "integer"
+                      },
+                      "titleOriginal": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "tagsCloudBottom": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "link": {
+                        "type": "string"
+                      },
+                      "sort": {
+                        "type": "integer"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "targetId": {
+                        "type": "integer"
+                      },
+                      "targetType": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "titleOriginal": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "articlesLinkedId": {
+                  "type": "array",
+                  "items": {}
+                },
+                "styles": {
+                  "type": "string"
+                },
+                "alternativeUrl": {
+                  "description": "В просмотренной выборке только null. Тип непустого значения не подтверждён."
+                },
+                "utpSetId": {
+                  "type": "integer"
+                },
+                "isShowUniversalForm": {
+                  "type": "boolean"
+                },
+                "faqsId": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "TourJoins": {
+        "type": "object",
+        "properties": {
+          "currency": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "symbol": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "guide": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "isShown": {
+                  "type": "boolean"
+                },
+                "surname": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "patronymic": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "shortDescription": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "yearStart": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "seo": {
+                  "type": "string"
+                },
+                "pageId": {
+                  "type": "integer"
+                },
+                "pagesAdditionalId": {
+                  "type": "string"
+                },
+                "tagsId": {
+                  "type": "string"
+                },
+                "photosId": {
+                  "type": "string"
+                },
+                "video": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pagesId": {
+                  "type": "string"
+                },
+                "isShowUniversalForm": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "faq": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "isDefault": {
+                  "type": "boolean"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "service": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "paymentType": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "inFooter": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "icon": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "condition": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                },
+                "icon": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "scheduleTypeTour": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sort": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "cardTagSet": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "TourDetailResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "entity": {
+            "$ref": "#/components/schemas/TourEntity"
+          },
+          "joinEntities": {
+            "$ref": "#/components/schemas/TourJoins"
+          }
+        },
+        "required": [
+          "success",
+          "entity",
+          "joinEntities"
+        ]
+      },
+      "TourDetailRequest": {
+        "type": "object",
+        "properties": {
+          "joinEntities": {
+            "type": "object",
+            "properties": {
+              "currency": {
+                "type": "array",
+                "items": {}
+              },
+              "guide": {
+                "type": "array",
+                "items": {}
+              },
+              "faq": {
+                "type": "array",
+                "items": {}
+              },
+              "service": {
+                "type": "array",
+                "items": {}
+              },
+              "paymentType": {
+                "type": "array",
+                "items": {}
+              },
+              "condition": {
+                "type": "array",
+                "items": {}
+              },
+              "scheduleTypeTour": {
+                "type": "array",
+                "items": {}
+              },
+              "cardTagSet": {
+                "type": "array",
+                "items": {}
+              }
+            }
+          }
+        },
+        "required": [
+          "joinEntities"
+        ],
+        "example": {
+          "joinEntities": {
+            "currency": [],
+            "guide": [],
+            "faq": [],
+            "service": [],
+            "paymentType": [],
+            "condition": [],
+            "scheduleTypeTour": [],
+            "cardTagSet": []
+          }
+        }
+      },
+      "GroupedTagResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "category": {
+                      "type": "object",
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "isActive": {
+                          "type": "boolean"
+                        },
+                        "name": {
+                          "type": "string"
+                        },
+                        "sort": {
+                          "type": "integer"
+                        }
+                      }
+                    },
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "id": {
+                            "type": "integer"
+                          },
+                          "isActive": {
+                            "type": "boolean"
+                          },
+                          "name": {
+                            "type": "string"
+                          },
+                          "sort": {
+                            "type": "integer"
+                          },
+                          "url": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "PageOptionsResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "alias": {
+                  "type": "string"
+                },
+                "isActive": {
+                  "type": "boolean"
+                },
+                "parentPageId": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "url": {
+                  "type": "string"
+                },
+                "alternativeUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "PhotoAttachmentInput": {
+        "type": "object",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "isShowOnPage": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ExcursionPhotosUpdateRequest": {
+        "type": "object",
+        "required": [
+          "id",
+          "photosId"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "integer"
+            ],
+            "description": "Маршрут интерфейса передаёт ID как строку.",
+            "examples": [
+              "2748"
+            ]
+          },
+          "photosId": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PhotoAttachmentInput"
+            },
+            "description": "Полный оставшийся список, в порядке отображения. Интерфейс исключает отвязанные фотографии."
+          }
+        }
+      },
+      "GalleryPhoto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "sort": {
+            "type": "integer"
+          },
+          "src": {
+            "type": "string"
+          },
+          "meta": {
+            "type": "object",
+            "properties": {
+              "alt": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "sourcePublic": {
+                "type": "string"
+              },
+              "uploader": {
+                "type": "string"
+              }
+            }
+          },
+          "srcBig": {
+            "type": "string"
+          },
+          "srcSmall": {
+            "type": "string"
+          }
+        }
+      },
+      "PhotoDetailResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "entity": {
+            "$ref": "#/components/schemas/GalleryPhoto"
+          }
+        },
+        "required": [
+          "success",
+          "entity"
+        ]
+      },
+      "PageDetailRequest": {
+        "type": "object",
+        "properties": {
+          "joinEntities": {
+            "oneOf": [
+              {
+                "type": "array",
+                "maxItems": 0
+              },
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {}
+                }
+              }
+            ]
+          }
+        },
+        "required": [
+          "joinEntities"
+        ]
+      },
+      "PageSeo": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "h1": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "string"
+          },
+          "titleBreadcrumbs": {
+            "type": "string"
+          },
+          "titleMenu": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string",
+            "description": "Поле формы. В проверенных ответах отсутствовало."
+          },
+          "meta": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "У статьи №1116 есть строка с ld+json. Запись и отображение не проверялись."
+          }
+        }
+      },
+      "PageEntity": {
+        "description": "Поля статьи №1116 и начальных значений страницы. CMS может передавать другие поля. Начальный шаблон общего типа отличается от статьи.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "pageTypeId": {
+            "type": "integer"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "alternativeUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parentPageId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "authorId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "date": {
+            "type": "string"
+          },
+          "anons": {
+            "type": "string"
+          },
+          "contentTop": {
+            "type": "string"
+          },
+          "contentBottom": {
+            "type": "string"
+          },
+          "seo": {
+            "$ref": "#/components/schemas/PageSeo"
+          },
+          "photoId": {
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ],
+            "description": "ID, пустая строка в начальных значениях или null после нормализации."
+          },
+          "photo": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "faqsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "articlesLinkedId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "articlesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "PageDetailResponse": {
+        "type": "object",
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "entity": {
+            "$ref": "#/components/schemas/PageEntity"
+          },
+          "joinEntities": {
+            "oneOf": [
+              {
+                "type": "array",
+                "maxItems": 0
+              },
+              {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {}
+                }
+              }
+            ]
+          }
+        },
+        "required": [
+          "success",
+          "entity",
+          "joinEntities"
+        ]
+      },
+      "PageWriteObject": {
+        "type": "object",
+        "description": "Интерфейс отправляет полный объект страницы. PageEntity описывает наблюдавшиеся поля. Обязательные поля, допустимые типы значений и правила записи требуют серверной проверки.",
+        "properties": {
+          "id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "isActive": {
+            "type": "boolean"
+          },
+          "pageTypeId": {
+            "type": [
+              "integer",
+              "string"
+            ],
+            "description": "Клиент подставляет параметр маршрута. Допустимые формы для сервера не проверялись."
+          },
+          "alias": {
+            "type": "string"
+          },
+          "alternativeUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parentPageId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "authorId": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "date": {
+            "type": "string"
+          },
+          "anons": {
+            "type": "string"
+          },
+          "contentTop": {
+            "type": "string"
+          },
+          "contentBottom": {
+            "type": "string"
+          },
+          "seo": {
+            "$ref": "#/components/schemas/PageSeo"
+          },
+          "photoId": {
+            "type": [
+              "integer",
+              "string",
+              "null"
+            ],
+            "description": "ID, пустая строка в начальных значениях или null после нормализации."
+          },
+          "photo": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "faqsId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "articlesLinkedId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "articlesId": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "ArticleDraftRequest": {
+        "description": "Проверка в локальном backend перед созданием черновика. Серверный контракт записи остаётся неподтверждённым.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PageWriteObject"
+          },
+          {
+            "type": "object",
+            "required": [
+              "pageTypeId",
+              "isActive",
+              "name"
+            ],
+            "properties": {
+              "pageTypeId": {
+                "const": 2
+              },
+              "isActive": {
+                "const": false
+              },
+              "name": {
+                "pattern": "\\S"
+              }
+            }
+          }
+        ]
+      },
+      "PhotoGalleryListResponse": {
+        "type": "object",
+        "required": [
+          "success",
+          "data"
+        ],
+        "properties": {
+          "success": {
+            "type": "boolean"
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "items",
+              "totalCount"
+            ],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/GalleryPhoto"
+                }
+              },
+              "totalCount": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "CmsBasic": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "Проверено для входа в панель, чтения экскурсии и выбранных запросов статьи. Права записи через это подключение не проверялись.",
+        "x-tested-scope": {
+          "panel": "/site-excurspb-manage/",
+          "read-only": [
+            "/ajax/admin-old/entity/excursion/2748/get/",
+            "/ajax/admin-old/entity/page/default/",
+            "/ajax/admin-old/entity/page/1116/get/",
+            "/ajax/admin/entity-site-url/page/1116/"
+          ],
+          "gallery-read": {
+            "path": "/ajax/admin/custom-request/",
+            "model": "photo",
+            "action": "get"
+          }
+        }
+      }
+    }
+  },
+  "x-photo-inspection": {
+    "route": "#/entity/excursion/2748/photo/",
+    "bundle": "/asset/main-admin-CIM_mckO.js",
+    "sha256": "27b48947be586d6a3cc66b71a463bd4ac7d410466bd6f3342066e9d65e34e8db",
+    "liveWrites": 0
+  },
+  "security": [
+    {
+      "CmsBasic": []
+    }
+  ]
+}

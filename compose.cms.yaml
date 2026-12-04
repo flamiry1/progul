@@ -1,0 +1,14 @@
+services:
+  progulki:
+    environment:
+      PROGULKI_CMS_USER_FILE: /run/secrets/cms_user
+      PROGULKI_CMS_PASSWORD_FILE: /run/secrets/cms_password
+    secrets:
+      - cms_user
+      - cms_password
+
+secrets:
+  cms_user:
+    file: ${PROGULKI_CMS_USER_HOST_FILE:-./.secrets/cms-user}
+  cms_password:
+    file: ${PROGULKI_CMS_PASSWORD_HOST_FILE:-./.secrets/cms-password}

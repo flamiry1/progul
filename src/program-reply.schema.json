@@ -1,0 +1,187 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ответ Прогула о программе",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "answer": { "$ref": "#/$defs/nonBlank" },
+    "question": { "$ref": "#/$defs/nonBlank" },
+    "action": { "enum": ["create_excursion", "update_excursion", "create_tour", "update_tour"] },
+    "summary": { "$ref": "#/$defs/nonBlank" },
+    "fields": { "$ref": "#/$defs/fields" },
+    "photoIds": { "type": "array", "items": { "$ref": "#/$defs/id" }, "maxItems": 150, "uniqueItems": true },
+    "sections": { "type": "array", "items": { "$ref": "#/$defs/section" }, "minItems": 1, "maxItems": 30 },
+    "photoMeta": { "type": "array", "items": { "$ref": "#/$defs/photoEdit" }, "minItems": 1, "maxItems": 30 },
+    "photoQueries": {
+      "description": "По одному поисковому запросу на каждую отдельную остановку или достопримечательность. Разные ракурсы одного места не считаются отдельными объектами.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/nonBlank", "maxLength": 150 },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "photoDescriptions": {
+      "description": "Необязательные короткие визуальные приметы для каждого места из photoQueries. Ключ — точное название из photoQueries.",
+      "type": "object",
+      "propertyNames": { "maxLength": 150 },
+      "additionalProperties": { "type": "string", "maxLength": 300 }
+    },
+    "photoSearchNames": {
+      "description": "Уточнённые названия для поиска фото той же остановки. Ключ — точное название из photoQueries.",
+      "type": "object",
+      "propertyNames": { "maxLength": 150 },
+      "additionalProperties": { "$ref": "#/$defs/nonBlank", "maxLength": 150 }
+    },
+    "route": { "$ref": "#/$defs/route" }
+  },
+  "oneOf": [
+    { "required": ["answer"], "maxProperties": 1 },
+    { "required": ["question"], "maxProperties": 1 },
+    {
+      "required": ["action"],
+      "not": { "anyOf": [{ "required": ["answer"] }, { "required": ["question"] }] },
+      "anyOf": [
+        { "required": ["fields"] }, { "required": ["photoIds"] }, { "required": ["sections"] },
+        { "required": ["photoMeta"] }, { "required": ["photoQueries"] }
+      ]
+    }
+  ],
+  "allOf": [
+    {
+      "if": { "required": ["action"], "properties": { "action": { "enum": ["create_excursion", "create_tour"] } } },
+      "then": {
+        "required": ["fields"],
+        "properties": { "fields": { "required": ["name"], "properties": { "isActive": { "const": false } } } },
+        "not": { "required": ["sections"] }
+      }
+    },
+    {
+      "if": { "required": ["route"] },
+      "then": { "required": ["action"], "properties": { "action": { "const": "create_excursion" } } }
+    },
+    {
+      "if": { "required": ["action"], "properties": { "action": { "const": "create_excursion" } } },
+      "then": {
+        "properties": {
+          "fields": {
+            "required": ["seo"],
+            "properties": {
+              "seo": {
+                "required": ["title", "h1", "description", "keywords"],
+                "properties": {
+                  "title": { "$ref": "#/$defs/nonBlank" },
+                  "h1": { "$ref": "#/$defs/nonBlank" },
+                  "description": { "$ref": "#/$defs/nonBlank" },
+                  "keywords": { "$ref": "#/$defs/nonBlank" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "not": { "required": ["action"], "properties": { "action": { "const": "create_excursion" } } } },
+      "then": { "properties": { "fields": { "not": { "required": ["faqsId"] } } } }
+    },
+    {
+      "if": { "required": ["action"], "properties": { "action": { "enum": ["create_excursion", "update_excursion"] } } },
+      "then": { "properties": { "fields": { "not": { "required": ["duration"] } } } }
+    },
+    {
+      "if": { "required": ["action"], "properties": { "action": { "enum": ["create_tour", "update_tour"] } } },
+      "then": {
+        "properties": {
+          "fields": { "not": { "required": ["excursionTypeId"] } },
+          "sections": { "items": { "properties": { "changes": { "propertyNames": { "enum": ["name", "sort", "isActive"] } } } } }
+        }
+      },
+      "else": { "properties": { "fields": { "not": { "required": ["programByDays"] } } } }
+    }
+  ],
+  "$defs": {
+    "nonBlank": { "type": "string", "pattern": "\\S" },
+    "id": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "idList": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+    "fields": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/nonBlank", "maxLength": 240 },
+        "shortDescription": { "type": "string" },
+        "description": { "type": "string" },
+        "productCard": { "type": "string" },
+        "priceFrom": { "type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991 },
+        "age": { "$ref": "#/$defs/idList" },
+        "pageId": { "$ref": "#/$defs/id" },
+        "pagesAdditionalId": { "$ref": "#/$defs/idList" },
+        "excursionTypeId": { "$ref": "#/$defs/id" },
+        "isActive": { "type": "boolean" },
+        "isArchive": { "type": "boolean" },
+        "tagsId": { "$ref": "#/$defs/idList" },
+        "faqsId": { "$ref": "#/$defs/idList", "maxItems": 5, "uniqueItems": true },
+        "seo": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "enum": ["title", "h1", "description", "keywords", "titleBreadcrumbs"] },
+          "additionalProperties": { "type": "string" }
+        },
+        "comment": { "type": "string" },
+        "duration": { "type": "string" },
+        "programByDays": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "route": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "maxLength": 240 },
+        "duration": { "type": "string" },
+        "description": { "type": "string" },
+        "extraPay": { "type": "string" },
+        "addressStartId": { "$ref": "#/$defs/id" },
+        "addressEndId": { "$ref": "#/$defs/id" },
+        "guideId": { "$ref": "#/$defs/id" }
+      }
+    },
+    "section": {
+      "type": "object",
+      "required": ["id", "changes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "changes": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "name": { "type": "string", "maxLength": 240 },
+            "sort": { "type": "integer", "minimum": -2147483647, "maximum": 2147483647 },
+            "isActive": { "type": "boolean" },
+            "duration": { "type": "string" },
+            "description": { "type": "string" },
+            "extraPay": { "type": "string" },
+            "addressStartId": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+            "addressEndId": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+            "guideId": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] }
+          }
+        }
+      }
+    },
+    "photoEdit": {
+      "type": "object",
+      "required": ["id", "changes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "changes": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "enum": ["title", "alt", "source", "sourcePublic", "uploader"] },
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+profile=${1:-}
+
+need() {
+    if ! command -v "$1" >/dev/null 2>&1; then
+        echo "Адаптер $1 не установлен в этот образ" >&2
+        exit 1
+    fi
+}
+
+profile_dir="${PROGULKI_DATA:-/var/lib/progulki}/agents/$profile"
+
+# Общее окружение агента: свой HOME, чтобы вход не смешивался с сервисом.
+set -- env -i \
+    PATH="$PATH" LANG="${LANG:-C.UTF-8}" TERM="${TERM:-xterm-256color}" NO_BROWSER=1 \
+    HOME="$profile_dir" XDG_CONFIG_HOME="$profile_dir/.config" \
+    XDG_DATA_HOME="$profile_dir/.local/share" XDG_CACHE_HOME="$profile_dir/.cache"
+
+dirs=".config .local/share .cache"
+case "$profile" in
+    codex)
+        need codex-acp
+        dirs="$dirs .codex"
+        set -- "$@" CODEX_HOME="$profile_dir/.codex"
+        set -- "$@" codex login --device-auth
+        ;;
+    gemini)
+        need gemini
+        dirs="$dirs .gemini"
+        set -- "$@" gemini
+        ;;
+    *)
+        echo 'Использование: progulki-agent-login codex|gemini' >&2
+        exit 2
+        ;;
+esac
+
+for dir in $dirs; do
+    mkdir -p "$profile_dir/$dir"
+done
+cd "$profile_dir"
+exec "$@"

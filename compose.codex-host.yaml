@@ -1,0 +1,11 @@
+services:
+  progulki:
+    environment:
+      PROGULKI_CODEX_COMMAND: /usr/local/bin/progulki-codex-host
+      PROGULKI_CODEX_ON_MAC: "1"
+    secrets:
+      - progulki_codex_bridge
+
+secrets:
+  progulki_codex_bridge:
+    file: ./.codex-host/token

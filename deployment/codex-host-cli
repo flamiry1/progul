@@ -1,0 +1,5 @@
+#!/bin/sh
+exec "$PROGULKI_HOST_CODEX_BIN" \
+  -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' \
+  -c 'features.shell_tool=false' -c 'features.plugins=false' \
+  -c 'mcp_servers={}' -c 'web_search="disabled"' "$@"

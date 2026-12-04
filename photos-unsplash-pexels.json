@@ -1,0 +1,180 @@
+{
+  "name": "Прикреплённые фото Unsplash и Pexels",
+  "graph": {
+    "nodes": [
+      {
+        "id": "cms",
+        "type": "source",
+        "config": {},
+        "position": {
+          "x": 45,
+          "y": 250
+        }
+      },
+      {
+        "id": "programs",
+        "type": "program_each",
+        "title": "Все экскурсии и туры",
+        "config": {
+          "kind": "all",
+          "selection": "catalog"
+        },
+        "position": {
+          "x": 325,
+          "y": 250
+        }
+      },
+      {
+        "id": "attached",
+        "type": "program_data",
+        "title": "Прикреплённые фото",
+        "config": {
+          "scope": "photos"
+        },
+        "position": {
+          "x": 605,
+          "y": 250
+        }
+      },
+      {
+        "id": "source_match",
+        "type": "condition",
+        "title": "Источник содержит Unsplash или Pexels",
+        "config": {
+          "field": "programDetails.photos.*.meta.source",
+          "op": "contains_any",
+          "value": "unsplash, pexels",
+          "quantifier": "any"
+        },
+        "position": {
+          "x": 885,
+          "y": 250
+        }
+      },
+      {
+        "id": "public_with_source",
+        "type": "condition",
+        "title": "Отображаемый источник содержит Unsplash или Pexels",
+        "config": {
+          "field": "programDetails.photos.*.meta.sourcePublic",
+          "op": "contains_any",
+          "value": "unsplash, pexels",
+          "quantifier": "any"
+        },
+        "position": {
+          "x": 1165,
+          "y": 85
+        }
+      },
+      {
+        "id": "public_without_source",
+        "type": "condition",
+        "title": "Отображаемый источник содержит Unsplash или Pexels",
+        "config": {
+          "field": "programDetails.photos.*.meta.sourcePublic",
+          "op": "contains_any",
+          "value": "unsplash, pexels",
+          "quantifier": "any"
+        },
+        "position": {
+          "x": 1165,
+          "y": 445
+        }
+      },
+      {
+        "id": "report_both",
+        "type": "export",
+        "title": "Добавить в общий CSV",
+        "config": {
+          "format": "csv",
+          "filename": "Unsplash и Pexels - совпадения",
+          "csvColumns": {
+            "ID фото по source": "{{ outputs.source_match.condition.ids }}",
+            "ID фото по sourcePublic": "{{ outputs.public_with_source.condition.ids }}"
+          }
+        },
+        "position": {
+          "x": 1445,
+          "y": 25
+        }
+      },
+      {
+        "id": "report_source",
+        "type": "export",
+        "title": "Добавить в общий CSV",
+        "config": {
+          "format": "csv",
+          "filename": "Unsplash и Pexels - совпадения",
+          "csvColumns": {
+            "ID фото по source": "{{ outputs.source_match.condition.ids }}",
+            "ID фото по sourcePublic": "[]"
+          }
+        },
+        "position": {
+          "x": 1445,
+          "y": 205
+        }
+      },
+      {
+        "id": "report_public",
+        "type": "export",
+        "title": "Добавить в общий CSV",
+        "config": {
+          "format": "csv",
+          "filename": "Unsplash и Pexels - совпадения",
+          "csvColumns": {
+            "ID фото по source": "{{ outputs.source_match.condition.ids }}",
+            "ID фото по sourcePublic": "{{ outputs.public_without_source.condition.ids }}"
+          }
+        },
+        "position": {
+          "x": 1445,
+          "y": 445
+        }
+      }
+    ],
+    "edges": [
+      {
+        "from": "cms",
+        "to": "programs"
+      },
+      {
+        "from": "programs",
+        "to": "attached"
+      },
+      {
+        "from": "attached",
+        "to": "source_match"
+      },
+      {
+        "from": "source_match",
+        "to": "public_with_source",
+        "port": "true"
+      },
+      {
+        "from": "source_match",
+        "to": "public_without_source",
+        "port": "false"
+      },
+      {
+        "from": "public_with_source",
+        "to": "report_both",
+        "port": "true"
+      },
+      {
+        "from": "public_with_source",
+        "to": "report_source",
+        "port": "false"
+      },
+      {
+        "from": "public_without_source",
+        "to": "report_public",
+        "port": "true"
+      }
+    ],
+    "limits": {
+      "steps": 40,
+      "minutes": 180
+    }
+  }
+}

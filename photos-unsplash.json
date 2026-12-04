@@ -1,0 +1,231 @@
+{
+  "name": "Прикреплённые фото Unsplash",
+  "graph": {
+    "nodes": [
+      {
+        "id": "cms",
+        "type": "source",
+        "config": {},
+        "position": {
+          "x": 45,
+          "y": 250
+        }
+      },
+      {
+        "id": "programs",
+        "type": "program_each",
+        "title": "Все экскурсии и туры",
+        "config": {
+          "kind": "all",
+          "selection": "catalog"
+        },
+        "position": {
+          "x": 325,
+          "y": 250
+        }
+      },
+      {
+        "id": "attached",
+        "type": "program_data",
+        "title": "Прикреплённые фото",
+        "config": {
+          "scope": "photos"
+        },
+        "position": {
+          "x": 605,
+          "y": 250
+        }
+      },
+      {
+        "id": "source_match",
+        "type": "condition",
+        "title": "Источник содержит Unsplash",
+        "config": {
+          "field": "programDetails.photos.*.meta.source",
+          "op": "contains",
+          "value": "unsplash",
+          "quantifier": "any"
+        },
+        "position": {
+          "x": 885,
+          "y": 250
+        }
+      },
+      {
+        "id": "public_with_source",
+        "type": "condition",
+        "title": "Отображаемый источник содержит Unsplash",
+        "config": {
+          "field": "programDetails.photos.*.meta.sourcePublic",
+          "op": "contains",
+          "value": "unsplash",
+          "quantifier": "any"
+        },
+        "position": {
+          "x": 1165,
+          "y": 85
+        }
+      },
+      {
+        "id": "public_without_source",
+        "type": "condition",
+        "title": "Отображаемый источник содержит Unsplash",
+        "config": {
+          "field": "programDetails.photos.*.meta.sourcePublic",
+          "op": "contains",
+          "value": "unsplash",
+          "quantifier": "any"
+        },
+        "position": {
+          "x": 1165,
+          "y": 445
+        }
+      },
+      {
+        "id": "both_fields",
+        "type": "template",
+        "title": "ID фото по двум полям",
+        "config": {
+          "target": "text",
+          "template": "Программа: {{ meta.name }} ({{ meta.kind }}/{{ meta.programId }})\n\n- ID фото, где `source` содержит Unsplash: `{{ outputs.source_match.condition.ids }}`\n- ID фото, где `sourcePublic` содержит Unsplash: `{{ outputs.public_with_source.condition.ids }}`"
+        },
+        "position": {
+          "x": 1445,
+          "y": 25
+        }
+      },
+      {
+        "id": "source_only",
+        "type": "template",
+        "title": "ID фото по источнику",
+        "config": {
+          "target": "text",
+          "template": "Программа: {{ meta.name }} ({{ meta.kind }}/{{ meta.programId }})\n\n- ID фото, где `source` содержит Unsplash: `{{ outputs.source_match.condition.ids }}`"
+        },
+        "position": {
+          "x": 1445,
+          "y": 205
+        }
+      },
+      {
+        "id": "public_only",
+        "type": "template",
+        "title": "ID фото по отображаемому источнику",
+        "config": {
+          "target": "text",
+          "template": "Программа: {{ meta.name }} ({{ meta.kind }}/{{ meta.programId }})\n\n- ID фото, где `sourcePublic` содержит Unsplash: `{{ outputs.public_without_source.condition.ids }}`"
+        },
+        "position": {
+          "x": 1445,
+          "y": 445
+        }
+      },
+      {
+        "id": "report_both",
+        "type": "export",
+        "title": "Добавить в общий CSV",
+        "config": {
+          "format": "csv",
+          "filename": "Unsplash - все фото",
+          "csvColumns": {
+            "ID фото по source": "{{ outputs.source_match.condition.ids }}",
+            "ID фото по sourcePublic": "{{ outputs.public_with_source.condition.ids }}"
+          }
+        },
+        "position": {
+          "x": 1725,
+          "y": 25
+        }
+      },
+      {
+        "id": "report_source",
+        "type": "export",
+        "title": "Добавить в общий CSV",
+        "config": {
+          "format": "csv",
+          "filename": "Unsplash - все фото",
+          "csvColumns": {
+            "ID фото по source": "{{ outputs.source_match.condition.ids }}",
+            "ID фото по sourcePublic": "[]"
+          }
+        },
+        "position": {
+          "x": 1725,
+          "y": 205
+        }
+      },
+      {
+        "id": "report_public",
+        "type": "export",
+        "title": "Добавить в общий CSV",
+        "config": {
+          "format": "csv",
+          "filename": "Unsplash - все фото",
+          "csvColumns": {
+            "ID фото по source": "{{ outputs.source_match.condition.ids }}",
+            "ID фото по sourcePublic": "{{ outputs.public_without_source.condition.ids }}"
+          }
+        },
+        "position": {
+          "x": 1725,
+          "y": 445
+        }
+      }
+    ],
+    "edges": [
+      {
+        "from": "cms",
+        "to": "programs"
+      },
+      {
+        "from": "programs",
+        "to": "attached"
+      },
+      {
+        "from": "attached",
+        "to": "source_match"
+      },
+      {
+        "from": "source_match",
+        "to": "public_with_source",
+        "port": "true"
+      },
+      {
+        "from": "source_match",
+        "to": "public_without_source",
+        "port": "false"
+      },
+      {
+        "from": "public_with_source",
+        "to": "both_fields",
+        "port": "true"
+      },
+      {
+        "from": "public_with_source",
+        "to": "source_only",
+        "port": "false"
+      },
+      {
+        "from": "public_without_source",
+        "to": "public_only",
+        "port": "true"
+      },
+      {
+        "from": "both_fields",
+        "to": "report_both"
+      },
+      {
+        "from": "source_only",
+        "to": "report_source"
+      },
+      {
+        "from": "public_only",
+        "to": "report_public"
+      }
+    ],
+    "limits": {
+      "steps": 40,
+      "minutes": 120
+    }
+  }
+}

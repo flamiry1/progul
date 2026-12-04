@@ -1,0 +1,17 @@
+{
+  "name": "Программы дороже 70 000 ₽",
+  "graph": {
+    "nodes": [
+      {"id":"cms","type":"source","config":{},"position":{"x":45,"y":85}},
+      {"id":"programs","type":"program_each","title":"Весь каталог","config":{"kind":"all","selection":"catalog"},"position":{"x":325,"y":85}},
+      {"id":"price","type":"condition","title":"Цена от выше 70 000 ₽","config":{"field":"program.priceFrom","op":"gt","value":"70000"},"position":{"x":605,"y":85}},
+      {"id":"report","type":"export","title":"Список программ в CSV","config":{"format":"csv","filename":"Программы дороже 70000"},"position":{"x":885,"y":85}}
+    ],
+    "edges": [
+      {"from":"cms","to":"programs"},
+      {"from":"programs","to":"price"},
+      {"from":"price","to":"report","port":"true"}
+    ],
+    "limits":{"steps":40,"minutes":30}
+  }
+}
