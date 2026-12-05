@@ -12,11 +12,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    io::Cursor,
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::{io::Cursor, time::Duration};
 use tokio::sync::Semaphore;
 
 /// Размер одной партии визуальной проверки.
@@ -24,7 +20,6 @@ pub(crate) const PHOTO_LIMIT: usize = 8;
 const QUERY_LIMIT: usize = 300;
 const PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 static VISION_SLOTS: Semaphore = Semaphore::const_new(4);
-static UNSPLASH_DETAILS_SLOTS: Semaphore = Semaphore::const_new(4);
 const PHOTO_MODEL: &str = "openai/gpt-6.1-terra";
 const PHOTO_REASONING: &str = "medium";
 
@@ -266,7 +261,6 @@ pub struct Reviewer<'a> {
     agents: &'a Agents,
     selection: Selection,
     http: Client,
-    unsplash_unavailable: AtomicBool,
 }
 
 impl<'a> Reviewer<'a> {
@@ -278,7 +272,6 @@ impl<'a> Reviewer<'a> {
                 model: Some(PHOTO_MODEL.into()),
             },
             http: preview_client(),
-            unsplash_unavailable: AtomicBool::new(false),
         }
     }
 
@@ -291,73 +284,7 @@ impl<'a> Reviewer<'a> {
         area: Option<&PhotoArea>,
     ) -> Result<Vec<Verdict>> {
         let previews = photos.iter().map(ReviewPhoto::from).collect::<Vec<_>>();
-        let mut verdicts = self.check(query, program, season, &previews, area).await?;
-        // Search results can omit the shooting location. Look up only the shortlisted photos.
-        let details = futures_util::future::join_all(
-            photos
-                .iter_mut()
-                .filter(|photo| {
-                    photo.provider == "unsplash"
-                        && photo.location.is_none()
-                        && verdicts
-                            .iter()
-                            .any(|verdict| verdict.ok && verdict.id == photo.id)
-                })
-                .map(|photo| async {
-                    let _slot = UNSPLASH_DETAILS_SLOTS
-                        .acquire()
-                        .await
-                        .map_err(|_| photo.id.clone())?;
-                    if self.unsplash_unavailable.load(Ordering::Relaxed) {
-                        return Err(photo.id.clone());
-                    }
-                    match photos::unsplash_photo_location(&self.http, photo).await {
-                        Ok(location) => {
-                            photo.location = location;
-                            Ok(photo.location.as_ref().map(|_| ReviewPhoto::from(&*photo)))
-                        }
-                        Err(error) => {
-                            self.unsplash_unavailable.store(true, Ordering::Relaxed);
-                            eprintln!("{}", error.1);
-                            Err(photo.id.clone())
-                        }
-                    }
-                }),
-        )
-        .await;
-        let mut enriched = Vec::new();
-        let mut rejected = Vec::new();
-        for detail in details {
-            match detail {
-                Ok(Some(photo)) => enriched.push(photo),
-                Ok(None) => {}
-                Err(id) => rejected.push((id, "метка Unsplash недоступна")),
-            }
-        }
-        if !enriched.is_empty() {
-            let checked = self
-                .check(query, program, season, &enriched, area)
-                .await
-                .unwrap_or_default();
-            rejected.extend(enriched.into_iter().filter_map(|photo| {
-                match checked.iter().find(|verdict| verdict.id == photo.id) {
-                    Some(verdict) if verdict.ok => None,
-                    verdict => Some((
-                        photo.id,
-                        verdict
-                            .and_then(|v| v.rejection)
-                            .unwrap_or("метка не проверена"),
-                    )),
-                }
-            }));
-        }
-        for verdict in &mut verdicts {
-            if let Some((_, reason)) = rejected.iter().find(|(id, _)| id == &verdict.id) {
-                verdict.ok = false;
-                verdict.rejection = Some(*reason);
-            }
-        }
-        Ok(verdicts)
+        self.check(query, program, season, &previews, area).await
     }
 
     async fn check(
@@ -508,8 +435,6 @@ async fn preview(
         || ![
             "thumb.wikimedia.org",
             "upload.wikimedia.org",
-            "images.pexels.com",
-            "images.unsplash.com",
         ]
         .contains(&host)
     {

@@ -37,6 +37,7 @@ impl Store {
         let connection = Connection::open(file)?;
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS drafts (
                  id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
@@ -81,7 +82,8 @@ impl Store {
                  decided TEXT, decision TEXT, PRIMARY KEY (run_id, node_id)
              );
              CREATE INDEX IF NOT EXISTS runs_scenario ON runs(scenario_id, started DESC);
-             CREATE INDEX IF NOT EXISTS run_steps_order ON run_steps(run_id, seq);",
+             CREATE INDEX IF NOT EXISTS run_steps_order ON run_steps(run_id, seq);
+             CREATE INDEX IF NOT EXISTS approvals_run ON approvals(run_id);",
         )?;
         // Мягкая миграция: признак холостого прогона появился после первой версии схемы.
         let _ = connection.execute(

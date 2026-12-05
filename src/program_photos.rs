@@ -23,13 +23,27 @@ use uuid::Uuid;
 
 const CONCURRENT_STOPS: usize = 6;
 const PHOTOS_PER_STOP: usize = 6;
-const BANKS: [&str; 3] = ["commons", "pexels", "unsplash"];
+const BANKS: [&str; 1] = ["commons"];
+/// Фотобанки, которые больше не используются. В старых запросах их просто пропускаем.
+const RETIRED_BANKS: [&str; 2] = ["pexels", "unsplash"];
 static SEARCH_SLOTS: Semaphore = Semaphore::const_new(12);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 const JOB_RETENTION: Duration = Duration::from_secs(3600);
 
 fn default_sources() -> HashSet<String> {
     BANKS.into_iter().map(str::to_owned).collect()
+}
+
+/// Отбрасывает Pexels и Unsplash из сохранённых в браузере настроек и старых проверок.
+/// Если других источников не осталось, ищем на Wikimedia Commons.
+fn usable_sources<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<HashSet<String>, D::Error> {
+    let mut sources = <HashSet<String> as serde::Deserialize>::deserialize(input)?;
+    let before = sources.len();
+    sources.retain(|source| !RETIRED_BANKS.contains(&source.as_str()));
+    if sources.is_empty() && before > 0 {
+        sources = default_sources();
+    }
+    Ok(sources)
 }
 
 fn validate_sources(sources: &HashSet<String>) -> Result<()> {
@@ -161,7 +175,7 @@ pub struct EditorialRequest {
     platform: String,
     limit: usize,
     season: Season,
-    #[serde(default = "default_sources")]
+    #[serde(default = "default_sources", deserialize_with = "usable_sources")]
     sources: HashSet<String>,
     #[serde(default)]
     retry: bool,
@@ -391,7 +405,7 @@ pub struct Request {
     subjects: Vec<Subject>,
     #[serde(default)]
     season: Season,
-    #[serde(default = "default_sources")]
+    #[serde(default = "default_sources", deserialize_with = "usable_sources")]
     sources: HashSet<String>,
     #[serde(default)]
     exclude_ids: HashSet<String>,

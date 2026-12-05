@@ -154,7 +154,7 @@ def check(base):
     assert wait_server(base)["connected"] is False
     assert request(base, "/api/scenarios") == []
     nodes = request(base, "/api/scenarios/nodes")
-    assert [item["type"] for item in nodes] == ["source", "program_each", "program_data", "program_write", "template", "variables", "agent", "condition", "photo", "approval", "export", "draft"], nodes
+    assert [item["type"] for item in nodes] == ["source", "program_each", "program_data", "program_write", "template", "variables", "agent", "condition", "switch", "transform", "stop", "photo", "approval", "export", "draft"], nodes
 
     source = request(base, "/api/drafts", "POST", {"kind": "dzen", "title": "Исходник", "body": {"content": "Дом учёных, парадные залы"}})
     before = request(base, "/api/drafts")
@@ -203,6 +203,7 @@ def check(base):
     assert request(base, "/api/scenarios") == []
     assert request(base, "/api/runs?scenario=" + scenario["id"]) == []
     check_engine(base)
+    check_logic(base)
     check_schedule(base)
 
 
@@ -302,6 +303,51 @@ def check_engine(base):
     assert stale["status"] == 409, stale
 
 
+def logic_graph(draft_id, cases, default_action="fail"):
+    """Новые ноды: обработка текста, развилка по вариантам и завершение."""
+    return {
+        "nodes": [
+            {"id": "s1", "type": "source", "title": "Источник", "config": {"from": "draft", "draftId": draft_id}},
+            {"id": "x1", "type": "transform", "title": "Без HTML", "config": {"operation": "strip_html", "input": "<p>{{ text }}</p>"}},
+            {"id": "w1", "type": "switch", "title": "Что за объект", "config": {"value": "{{ text }}", "mode": "contains", "cases": cases}},
+            {"id": "x2", "type": "transform", "title": "Слова", "config": {"operation": "count", "unit": "words", "target": "var", "variable": "words"}},
+            {"id": "e1", "type": "export", "title": "Файл", "config": {"format": "md", "filename": "{{ vars.words }} слова"}},
+            {"id": "z1", "type": "stop", "title": "Не наш объект", "config": {"action": default_action, "message": "нет ветки для «{{ text }}»"}},
+        ],
+        "edges": [
+            {"from": "s1", "to": "x1"}, {"from": "x1", "to": "w1"},
+            {"from": "w1", "to": "x2", "port": "case2"}, {"from": "x2", "to": "e1"},
+            {"from": "w1", "to": "z1", "port": "default"},
+        ],
+        "limits": {"steps": 10, "minutes": 2},
+    }
+
+
+def check_logic(base):
+    """Развилка ведёт по нужной ветке, обработка текста пишет переменную, «Завершить» останавливает прогон."""
+    draft = request(base, "/api/drafts", "POST", {"kind": "dzen", "title": "Логика", "body": {"content": "Дом учёных на набережной"}})
+    bad = logic_graph(draft["id"], ["дворец", "дом"])
+    bad["edges"].append({"from": "z1", "to": "e1"})
+    assert request(base, "/api/scenarios/validate", "POST", {"graph": bad})["status"] == 400, "после «Завершить» цепочка не продолжается"
+    scenario = request(base, "/api/scenarios", "POST", {"name": "Логика", "graph": logic_graph(draft["id"], ["дворец", "дом"])})
+    run = request(base, "/api/scenarios/" + scenario["id"] + "/run", "POST", {"dryRun": False})
+    view = wait_status(base, run["runId"], {"done", "error"})
+    assert view["status"] == "done", view
+    assert [step["nodeId"] for step in view["steps"]] == ["s1", "x1", "w1", "x2", "e1"], view["steps"]
+    # Число слов посчитано нодой «Обработка текста» и попало в имя файла через {{ vars.words }}.
+    assert [file["name"] for file in view["files"]] == ["5 слова.md"], view["files"]
+
+    other = request(base, "/api/scenarios", "POST", {"name": "Логика: иначе", "graph": logic_graph(draft["id"], ["дворец", "музей"])})
+    run = request(base, "/api/scenarios/" + other["id"] + "/run", "POST", {"dryRun": False})
+    view = wait_status(base, run["runId"], {"done", "error"})
+    assert view["status"] == "error" and (view["error"] or "").startswith("нет ветки для «") and "Дом учёных" in view["error"], view
+    assert view["steps"][-1]["nodeId"] == "z1", view["steps"]
+
+    finish = request(base, "/api/scenarios", "POST", {"name": "Логика: стоп", "graph": logic_graph(draft["id"], ["дворец", "музей"], "finish")})
+    run = request(base, "/api/scenarios/" + finish["id"] + "/run", "POST", {"dryRun": False})
+    assert wait_status(base, run["runId"], {"done", "error"})["status"] == "done"
+
+
 def schedule_graph(draft_id):
     """Короткая цепочка без агента: расписание проверяем на быстрых шагах."""
     return {
@@ -369,7 +415,7 @@ def main():
         app = subprocess.Popen([str(ROOT / "target" / "debug" / "progulki")], cwd=ROOT, env=env)
         try:
             check(f"http://127.0.0.1:{port}")
-            print("OK: сценарии, ветки, подтверждение, фото, файлы, повтор с шага, cron и планировщик")
+            print("OK: сценарии, ветки, развилка, обработка текста, завершение, подтверждение, фото, файлы, повтор с шага, cron и планировщик")
         finally:
             app.terminate()
             app.wait(timeout=15)

@@ -99,12 +99,10 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
                   <small>{stepsLabel(row.nodes)} · изменён {new Date(row.updated).toLocaleString('ru-RU')}</small>
                 </div>
               </div>
-              {row.schedule && <div className="row between wrap">
-                <span className="tag">Расписание · {row.schedule}</span>
-              </div>}
-              <div className="row between wrap">
-                <span className="tag">
+              <div className="scenario-card-foot">
+                <span className="scenario-card-schedule">
                   {row.nextRun ? 'Следующий запуск · ' + nextRunLabel(row.nextRun) : row.enabled ? 'Автозапуск ждёт расписание' : 'Автозапуск выключен'}
+                  {row.schedule && <small>Расписание · {row.schedule}</small>}
                 </span>
                 {row.lastRun && (
                   <span className={'tag ' + (row.lastRun.status === 'done' ? 'mint' : row.lastRun.status === 'error' ? 'danger' : '')}>

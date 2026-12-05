@@ -3,7 +3,7 @@ import { useSessionState } from './sessionState';
 import { Camera, Check, ChevronLeft, ChevronRight, Clock3, Images, LoaderCircle, MapPin, RotateCw, WandSparkles } from 'lucide-react';
 import { api, labels, message, safeUrl, type Fields, type ProgramKind } from './api';
 import { Dropdown, Field, Modal } from './components';
-import { imageSrc, photoCredit, photoShootingPlace, UnsplashDownload, type Picture } from './PhotoEditor';
+import { imageSrc, photoCredit, photoShootingPlace, type Picture } from './PhotoEditor';
 import { programFields, type ProgramPlan } from './programAgent';
 import './program-review.css';
 
@@ -17,12 +17,12 @@ function reviewPhotoSrc(photo: ProgramPhoto, fullSize = false) {
 function canAttach(photo: ProgramPhoto) {
   const url = safeUrl(photo.url);
   return url.startsWith('https://')
-    && ['images.pexels.com','upload.wikimedia.org'].includes(new URL(url).hostname);
+    && new URL(url).hostname === 'upload.wikimedia.org';
 }
 
 function photoUploadNotice(photo: ProgramPhoto) {
-  return photo.provider === 'unsplash'
-    ? 'Фото с Unsplash нельзя загрузить в админку'
+  return photo.provider === 'pexels' || photo.provider === 'unsplash'
+    ? 'Pexels и Unsplash больше не используем: замените кадр фото с Wikimedia Commons'
     : 'Это фото нельзя загрузить в админку';
 }
 
@@ -293,7 +293,6 @@ export function ProgramReviewCard({
                 {(photo.caption || photo.stop) && <strong>{photo.caption || photo.stop}</strong>}
                 <small>{photoCredit(photo)}</small>
                 {photoShootingPlace(photo) && <small className="photo-shooting-place"><MapPin size={13} aria-hidden="true"/>{photoShootingPlace(photo)}</small>}
-                {photo.provider === 'unsplash' && <UnsplashDownload photo={photo} title={photoTitle(photo)}/>}
                 {photo.url && attachedPhotoUrls.includes(photo.url)
                   ? <small><Check size={14} aria-hidden="true"/> Прикреплено</small>
                   : (canAttach(photo) || selected.includes(photo.id))
@@ -360,7 +359,6 @@ export function ProgramReviewCard({
     {openedPhoto && <Modal title={photoTitle(openedPhoto)} close={() => setOpenedPhotoId(undefined)}>
       {reviewPhotoSrc(openedPhoto, true) && <img className="program-review-enlarged" src={reviewPhotoSrc(openedPhoto, true)} alt={photoTitle(openedPhoto)}/>}
       <small>{photoCredit(openedPhoto)}</small>
-      {openedPhoto.provider === 'unsplash' && <UnsplashDownload key={openedPhoto.id} photo={openedPhoto} title={photoTitle(openedPhoto)}/>}
       {(canAttach(openedPhoto) || selected.includes(openedPhoto.id))
         ? <button type="button" className="button" disabled={disablePhotoChanges}
           onClick={() => onSelect(openedPhoto.id,!selected.includes(openedPhoto.id))}>

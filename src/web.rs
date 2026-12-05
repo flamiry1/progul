@@ -68,7 +68,10 @@ pub async fn serve() -> Result<()> {
     }
     let store = Arc::new(Store::open(&data.join("progulki.sqlite3"))?);
     let cms = Arc::new(Cms::new()?);
-    let agents = Arc::new(Agents::new(data.join("agents"), Arc::clone(&store)));
+    let agents = Arc::new(
+        Agents::new(data.join("agents"), Arc::clone(&store))
+            .with_local_api(format!("http://127.0.0.1:{}/api", address.port())),
+    );
     let scenarios = Arc::new(Scenarios::new(
         Arc::clone(&store),
         Arc::clone(&agents),
@@ -148,7 +151,6 @@ fn router(app: App, distribution: PathBuf) -> Router {
         .route("/photos/program-selection", post(program_photo_selection))
         .route("/photos/program-selection/jobs/{id}", post(start_program_photo_job).get(program_photo_job))
         .route("/photos/editorial-selection/jobs/{id}", post(start_editorial_photo_job).get(editorial_photo_job))
-        .route("/photos/unsplash/select", post(photo_select_unsplash))
         .route("/photos/local", post(upload_local))
         .route("/drafts", get(drafts).post(new_draft))
         .route(
@@ -161,6 +163,7 @@ fn router(app: App, distribution: PathBuf) -> Router {
         .route("/materials/sources", post(source_check))
         .route("/materials/preview", post(preview_html))
         .route("/agents", get(agents))
+        .route("/mcp/settings", get(mcp_settings).put(mcp_save))
         .route("/agents/api/settings", get(api_settings).put(api_save))
         .route("/agents/api/models", get(api_models))
         .route("/agents/program-reply/validate", post(validate_program_reply))
@@ -252,6 +255,14 @@ async fn api_guard(request: Request, next: Next) -> Response {
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
+}
+
+async fn mcp_settings(State(app): State<App>) -> Json<Value> {
+    Json(crate::mcp::public(&crate::mcp::settings(&app.store)))
+}
+
+async fn mcp_save(State(app): State<App>, Json(input): Json<crate::mcp::Settings>) -> Result<Json<Value>> {
+    Ok(Json(crate::mcp::save(&app.store, input)?))
 }
 
 async fn status(State(app): State<App>) -> Json<Value> {
@@ -585,16 +596,6 @@ async fn start_editorial_photo_job(
 async fn editorial_photo_job(State(app): State<App>, Path(id): Path<uuid::Uuid>) -> Result<Json<Value>> {
     Ok(Json(app.editorial_photo_jobs.status(&app.store, id).await?))
 }
-#[derive(Deserialize)]
-struct UnsplashSelection {
-    download_location: String,
-}
-
-async fn photo_select_unsplash(Json(input): Json<UnsplashSelection>) -> Result<StatusCode> {
-    photos::select_unsplash(&input.download_location).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 #[derive(Deserialize)]
 struct DraftQuery {
     kind: Option<String>,

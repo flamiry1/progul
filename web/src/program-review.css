@@ -28,7 +28,7 @@
 .program-review-intro { display: grid; align-self: center; gap: 16px; min-width: 0; }
 .program-review-intro h2 {
   max-width: 24ch;
-  font: 500 clamp(1.95rem, 3.4vw, 3.3rem)/1.07 Georgia, serif;
+  font: 680 clamp(1.8rem, 3vw, 2.8rem)/1.1 var(--font);
   letter-spacing: -.042em;
   overflow-wrap: anywhere;
 }
@@ -51,7 +51,7 @@
 .program-review-thumbnails img { width: 100%; aspect-ratio: 1.65; display: block; object-fit: cover; border-radius: 4px; background: var(--subtle); }
 .program-review-body { display: grid; gap: clamp(24px, 3.4vw, 42px); padding: var(--review-inset); }
 .program-review-body > section { display: grid; gap: 12px; min-width: 0; }
-.program-review-body h3 { font: 500 clamp(1.4rem, 2.2vw, 1.95rem)/1.16 Georgia, serif; }
+.program-review-body h3 { font: 650 clamp(1.25rem, 1.8vw, 1.6rem)/1.2 var(--font); letter-spacing: -.02em; }
 .program-review-body h3 svg { color: var(--primary); }
 .program-review-body h3:has(svg) { display: flex; align-items: center; gap: 8px; }
 .program-review-body h4 { margin: 0; font-size: .95rem; }

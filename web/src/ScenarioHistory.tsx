@@ -96,13 +96,14 @@ function RunHistory({ id }: { id:string }) {
     return groupSteps(steps ?? []).map(group => ({...group,
       number:group.program || group.steps[0]?.kind === 'program_each' ? ++number : undefined,
       failed:group.steps.filter(step => step.status === 'error').length,
+      search:(group.name + ' ' + (group.program ?? '')).toLocaleLowerCase('ru'),
     }));
   }, [steps]);
   const query = search.trim().toLocaleLowerCase('ru');
-  const filtered = groups.filter(group => (!errorsOnly || group.failed > 0) && (!query || (query.startsWith('#')
+  const filtered = useMemo(() => groups.filter(group => (!errorsOnly || group.failed > 0) && (!query || (query.startsWith('#')
     ? query === '#' + group.number
-    : (group.name + ' ' + (group.program ?? '')).toLocaleLowerCase('ru').includes(query))));
-  const iterations = groups.filter(group => group.number !== undefined).length;
+    : group.search.includes(query)))), [groups, errorsOnly, query]);
+  const iterations = useMemo(() => groups.filter(group => group.number !== undefined).length, [groups]);
   const selected = filtered.find(group => group.key === opened) ?? filtered.find(group => group.failed > 0) ?? filtered[0];
   if (!steps) return <Notice busy={!error} error={error}/>;
   if (!steps.length) return <Empty>Шагов пока нет или срок их хранения истёк.</Empty>;

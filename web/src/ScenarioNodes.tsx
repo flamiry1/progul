@@ -6,14 +6,17 @@ import {
   Camera,
   Download,
   FileText,
+  Flag,
   Inbox,
   Plus,
+  Route,
   ShieldCheck,
   Split,
   Variable,
+  WandSparkles,
   type LucideIcon,
 } from 'lucide-react';
-import type { NodeSpec, ScenarioFlowNode } from './scenarioModel';
+import { nodePorts, type NodeSpec, type ScenarioFlowNode } from './scenarioModel';
 
 export type NodeSlot = { source: string; port: string | null; edgeId?: string };
 export const ScenarioCanvasActions = createContext<{
@@ -45,6 +48,9 @@ const icons: Record<string, LucideIcon> = {
   download: Download,
   file: FileText,
   variable: Variable,
+  route: Route,
+  wand: WandSparkles,
+  flag: Flag,
 };
 
 export function iconFor(name: string): LucideIcon {
@@ -59,64 +65,85 @@ const statusLabels: Record<string, string> = {
   skipped: 'пропущен',
 };
 
+/** Группа ноды на холсте и в палитре: цвет иконки подсказывает, что делает шаг. */
+const groups: Record<string, string> = {
+  source: 'cms', program_each: 'cms', program_data: 'cms', program_write: 'cms',
+  template: 'text', variables: 'text', transform: 'text', agent: 'text', photo: 'text',
+  condition: 'logic', switch: 'logic', approval: 'logic', stop: 'logic',
+  export: 'result', draft: 'result',
+};
+
 export function ScenarioNodeCard({ data, selected, id }: NodeProps<ScenarioFlowNode>) {
   const actions = useContext(ScenarioCanvasActions);
   const Icon = iconFor(data.icon);
   const status = data.status && statusLabels[data.status];
-  const branch = data.kind === 'condition';
+  const ports = nodePorts(data.kind, data.config);
+  const open = new Set(data.openPorts ?? []);
+  const addLabel = (port: string | null, label?: string) =>
+    'Добавить ноду после «' + data.title + '»' + (port ? ' · ветка «' + label + '»' : '');
   return (
-    <div className={`flow-node${selected ? ' selected' : ''}${data.status ? ' ' + data.status : ''}${branch ? ' branch' : ''}`}>
+    <div className={'flow-node group-' + (groups[data.kind] ?? 'text') + (selected ? ' selected' : '') + (data.status ? ' ' + data.status : '') + (ports?.length ? ' has-ports' : '')}>
       <Handle type="target" position={Position.Left} />
       <button type="button" className="flow-node-head" onClick={(event) => { event.stopPropagation(); actions?.edit(id); }}
-        aria-label={'Редактировать ноду «' + data.title + '»'}>
+        aria-label={'Редактировать ноду «' + data.title + '»'} title={data.summary}>
         <span className="flow-node-icon"><Icon size={15} /></span>
-        <strong title={data.title}>{data.title}</strong>
+        <span className="flow-node-text">
+          <strong>{data.title}</strong>
+          {data.summary && <small>{data.summary}</small>}
+        </span>
+        {status && <span className={'flow-node-dot ' + data.status} role="status" aria-label={status} title={status} />}
       </button>
-      <p>{data.summary}</p>
-      {status && <span className={'flow-node-status ' + data.status}>{status}</span>}
-      {branch ? (
-        <>
-          <Handle id="true" type="source" position={Position.Right} className="branch-true" />
-          <Handle id="false" type="source" position={Position.Right} className="branch-false" />
-          <span className="flow-node-port true">да</span>
-          <span className="flow-node-port false">нет</span>
-        </>
-      ) : (
+      {ports === null ? <>
         <Handle type="source" position={Position.Right} />
-      )}
-      {data.openPorts?.map((port) => (
-        <button type="button" key={port ?? 'default'} className={'flow-add flow-output-add nodrag nopan' + (port ? ' branch-' + port : '')}
-          aria-label={'Добавить ноду после «' + data.title + '»' + (port ? ' · ветка «' + (port === 'true' ? 'да' : 'нет') + '»' : '')}
-          onClick={(event) => { event.stopPropagation(); actions?.add({ source:id, port }); }}>
-          <Plus size={15} />
-        </button>
-      ))}
+        {open.has(null) && <button type="button" className="flow-add flow-output-add nodrag nopan" aria-label={addLabel(null)}
+          onClick={(event) => { event.stopPropagation(); actions?.add({ source:id, port:null }); }}>
+          <Plus size={14} />
+        </button>}
+      </> : !!ports.length && <div className="flow-node-ports">
+        {ports.map((port) => <div key={port.id} className={'flow-node-port port-' + port.id}>
+          <span title={port.label}>{port.label}</span>
+          <Handle id={port.id} type="source" position={Position.Right} />
+          {open.has(port.id) && <button type="button" className="flow-add flow-output-add nodrag nopan" aria-label={addLabel(port.id, port.label)}
+            onClick={(event) => { event.stopPropagation(); actions?.add({ source:id, port:port.id }); }}>
+            <Plus size={14} />
+          </button>}
+        </div>)}
+      </div>}
     </div>
   );
 }
 
+const pickerGroups: [string, string][] = [
+  ['cms', 'Админка'],
+  ['text', 'Текст и агент'],
+  ['logic', 'Логика'],
+  ['result', 'Результат'],
+];
+
 export function NodePicker({ specs, add }: { specs: NodeSpec[]; add: (spec: NodeSpec) => void }) {
   return (
     <div className="stack">
-      <div className="palette-items">
-        {specs.map((spec) => {
-          const Icon = iconFor(spec.icon);
-          return (
-            <button
-              key={spec.type}
-              type="button"
-              className="palette-item"
-              onClick={() => add(spec)}
-            >
-              <span className="palette-icon"><Icon size={17} /></span>
-              <span>
-                <strong>{spec.title}</strong>
-                <small>{spec.summary}</small>
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      {pickerGroups.map(([group, title]) => {
+        const items = specs.filter((spec) => (groups[spec.type] ?? 'text') === group);
+        if (!items.length) return null;
+        return <section key={group} className="palette-group">
+          <h3>{title}</h3>
+          <div className="palette-items">
+            {items.map((spec) => {
+              const Icon = iconFor(spec.icon);
+              return (
+                <button key={spec.type} type="button" className={'palette-item group-' + group} onClick={() => add(spec)}>
+                  <span className="palette-icon"><Icon size={17} /></span>
+                  <span>
+                    <strong>{spec.title}</strong>
+                    <small>{spec.summary}</small>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>;
+      })}
       {!specs.length && <p className="muted">Нет доступных нод.</p>}
     </div>
   );

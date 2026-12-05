@@ -38,11 +38,14 @@ import {
   edgesFromGraph,
   fileSize,
   isRunActive,
+  MAX_CASES,
   nextRunLabel,
+  nodePorts,
   readScenarioGraph,
   specOf,
   stepsLabel,
   toFlow,
+  switchCases,
   toGraph,
   type ConfigField,
   type FlowEdge,
@@ -133,10 +136,32 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
     };
   }, [id, localEditsKey, setEdges, setNodes]);
 
+  // Черновик правок пишем в sessionStorage не на каждый кадр перетаскивания, а после паузы.
+  // При уходе со страницы или из редактора отложенная запись выполняется сразу.
+  const pendingEdits = useRef<(() => ScenarioEdits | undefined) | null>(null);
+  const flushEdits = useCallback(() => {
+    const read = pendingEdits.current;
+    if (!read) return;
+    pendingEdits.current = null;
+    writeSession<ScenarioEdits>(localEditsKey, read());
+  }, [localEditsKey]);
+  const discardEdits = useCallback(() => {
+    pendingEdits.current = null;
+    writeSession(localEditsKey, undefined);
+  }, [localEditsKey]);
   useEffect(() => {
     if (!loaded) return;
-    writeSession<ScenarioEdits>(localEditsKey, dirty ? {name,revision,graph:toGraph(nodes,edges,limits)} : undefined);
-  }, [dirty, edges, limits, loaded, localEditsKey, name, nodes, revision]);
+    pendingEdits.current = () => dirty ? {name,revision,graph:toGraph(nodes,edges,limits)} : undefined;
+    const timer = window.setTimeout(flushEdits, 300);
+    return () => window.clearTimeout(timer);
+  }, [dirty, edges, limits, loaded, flushEdits, name, nodes, revision]);
+  useEffect(() => {
+    window.addEventListener('pagehide', flushEdits);
+    return () => {
+      window.removeEventListener('pagehide', flushEdits);
+      flushEdits();
+    };
+  }, [flushEdits]);
 
   useEffect(() => {
     if (!initialRun) return;
@@ -263,9 +288,13 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
     const split = edges.find((edge) => edge.id === slot?.edgeId);
     const following = nodes.find((node) => node.id === split?.target);
     const nodeId = spec.type + '-' + crypto.randomUUID();
+    // Новая нода встаёт напротив своей ветки: вторая ветка ниже первой и так далее.
+    const branch = previous && slot?.port
+      ? Math.max(0, (nodePorts(previous.data.kind, previous.data.config) ?? []).findIndex((port) => port.id === slot.port))
+      : 0;
     const position = previous ? {
       x: previous.position.x + 280,
-      y: following?.position.y ?? previous.position.y + (slot?.port === 'false' ? 135 : 0),
+      y: following?.position.y ?? previous.position.y + branch * 120,
     } : { x: 45, y: 85 };
     const shift = following ? Math.max(0, position.x + 280 - following.position.x) : 0;
     const downstream = following && shift ? new Set(chainOrder(nodes, edges, following.id)) : new Set<string>();
@@ -290,7 +319,8 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
       },
     ]);
     if (previous && slot) {
-      const output = spec.type === 'condition' ? 'true' : null;
+      // Вставка между нодами: дальше цепочка идёт из первой ветки новой ноды.
+      const output = nodePorts(spec.type, config)?.[0]?.id ?? null;
       setEdges((current) => [
         ...current.filter((edge) => edge.id !== split?.id),
         {
@@ -343,6 +373,27 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
 
   function saveNodeConfig(nodeId: string, config: import('./api').Fields) {
     setDirty(true);
+    const node = nodes.find((item) => item.id === nodeId);
+    const kind = node?.data.kind ?? '';
+    const ports = nodePorts(kind, config);
+    // Ветки развилки нумеруются по порядку вариантов. Если вариант убрали или переставили,
+    // связь переезжает вслед за своим вариантом, а связь удалённого варианта снимается.
+    const moved = new Map<string, string | null>();
+    if (kind === 'switch' && node) {
+      const before = switchCases(node.data.config).map((item) => item.toLowerCase());
+      const after = switchCases(config).map((item) => item.toLowerCase());
+      before.forEach((item, index) => {
+        const next = after.indexOf(item);
+        moved.set('case' + (index + 1), next === -1 ? null : 'case' + (next + 1));
+      });
+    }
+    setEdges((current) => current.flatMap((edge) => {
+      if (edge.source !== nodeId) return [edge];
+      const port = edge.sourceHandle && moved.has(edge.sourceHandle) ? moved.get(edge.sourceHandle) ?? undefined : edge.sourceHandle;
+      if (port === undefined) return [];
+      const fits = ports === null ? !port : ports.some((item) => item.id === port);
+      return fits ? [{ ...edge, id:edgeKey(edge.source, edge.target, port), sourceHandle:port }] : [];
+    }));
     setNodes((current) =>
       current.map((node) => {
         if (node.id !== nodeId) return node;
@@ -360,10 +411,11 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
     const sourceNode = nodes.find((node) => node.id === connection.source);
     const targetNode = nodes.find((node) => node.id === connection.target);
     if (!sourceNode || !targetNode || targetNode.data.kind === 'source') return;
-    const port = sourceNode?.data.kind === 'condition' ? connection.sourceHandle ?? null : null;
-    // У условия ветку выбирают точкой «да» или «нет», у остальных узлов выход один.
-    if (sourceNode?.data.kind === 'condition' && !port) return;
-    if (sourceNode?.data.kind !== 'condition' && connection.sourceHandle) return;
+    // У условия и развилки ветку выбирают её точкой, у остальных узлов выход один, у «Завершить» — ни одного.
+    const ports = nodePorts(sourceNode.data.kind, sourceNode.data.config);
+    const port = ports ? connection.sourceHandle ?? null : null;
+    if (ports && !ports.some((item) => item.id === port)) return;
+    if (!ports && connection.sourceHandle) return;
     const id = edgeKey(connection.source, connection.target, port);
     if (edges.some((edge) => edge.id === id)) return;
     const rest = edges.filter(
@@ -477,6 +529,7 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
   async function remove() {
     await perform(async () => {
       await api('/scenarios/' + id + '?revision=' + revision, 'DELETE');
+      discardEdits();
       back();
     });
   }
@@ -487,14 +540,29 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
     return map;
   }, [run]);
 
-  const rendered = useMemo(
-    () => nodes.map((node) => {
-      const ports = node.data.kind === 'condition' ? ['true', 'false'] : [null];
-      const openPorts = ports.filter((port) => !edges.some((edge) => edge.source === node.id && (edge.sourceHandle ?? null) === port));
-      return { ...node, data: { ...node.data, status: statuses[node.id], openPorts } };
-    }),
-    [nodes, edges, statuses],
-  );
+  // Карточки на холсте получают статус и свободные выходы. Неизменившиеся ноды отдаём
+  // тем же объектом: иначе при перетаскивании одной ноды React Flow перерисовывает все.
+  const renderedCache = useRef(new Map<string, {source:ScenarioFlowNode; status?:string; ports:string; node:ScenarioFlowNode}>());
+  const rendered = useMemo(() => {
+    const used = new Set<string>();
+    for (const edge of edges) used.add(edge.source + '\u0000' + (edge.sourceHandle ?? ''));
+    const cache = new Map<string, {source:ScenarioFlowNode; status?:string; ports:string; node:ScenarioFlowNode}>();
+    const result = nodes.map((node) => {
+      const ports = nodePorts(node.data.kind, node.data.config);
+      const candidates = ports === null ? [null] : ports.map((port) => port.id);
+      const openPorts = candidates.filter((port) => !used.has(node.id + '\u0000' + (port ?? '')));
+      const status = statuses[node.id];
+      const key = openPorts.map(String).join('|');
+      const saved = renderedCache.current.get(node.id);
+      const entry = saved && saved.source === node && saved.status === status && saved.ports === key
+        ? saved : { source:node, status, ports:key, node:{ ...node, data:{ ...node.data, status, openPorts } } };
+      cache.set(node.id, entry);
+      return entry.node;
+    });
+    renderedCache.current = cache;
+    return result;
+  }, [nodes, edges, statuses]);
+  const renderedEdges = useMemo(() => edges.map((edge) => ({ ...edge, ...edgeOptions })), [edges]);
 
   const failedStep = run?.steps.filter((step) => step.status === 'error').at(-1);
   const pendingApproval = run?.approvals?.find((approval) => !approval.decided);
@@ -511,7 +579,7 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
         onClick={() => {
           if (!dirty) back();
           else setConfirmation({title:'Выйти из редактора?',text:'Несохранённые изменения будут потеряны.',action:'Выйти',
-            apply:() => { writeSession(localEditsKey,undefined); back(); },
+            apply:() => { discardEdits(); back(); },
           });
         }}
       >
@@ -579,7 +647,7 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
           <ScenarioCanvasActions.Provider value={{ add:setPicker, edit:setSelected }}>
             {loaded && <ReactFlow<ScenarioFlowNode, FlowEdge>
               nodes={rendered}
-              edges={edges.map((edge) => ({ ...edge, ...edgeOptions }))}
+              edges={renderedEdges}
               nodeTypes={nodeTypes}
               edgeTypes={edgeTypes}
               onInit={(instance) => { flow.current = instance; }}
@@ -603,7 +671,7 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
               }}
               deleteKeyCode={null}
               fitView
-              fitViewOptions={{ padding: 0.22 }}
+              fitViewOptions={{ padding: 0.22, maxZoom: 1, minZoom: 0.6 }}
               minZoom={0.35}
               proOptions={{ hideAttribution: true }}
             >
@@ -627,7 +695,8 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
         </div>
       </Modal>}
       {picker && !newNode && <Modal title={picker === 'start' ? 'Первая нода' : insertEdge ? 'Связь между нодами' : 'Добавить ноду'} close={closePicker}>
-        <NodePicker specs={specs.filter((spec) => !spec.legacy && (spec.type === 'source') === (picker === 'start'))}
+        <NodePicker specs={specs.filter((spec) => !spec.legacy && (spec.type === 'source') === (picker === 'start')
+          && !(insertEdge && nodePorts(spec.type, defaultConfig(spec))?.length === 0))}
           add={(spec) => setNewNode({spec,config:defaultConfig(spec)})}/>
         <div className="row"><button type="button" className="button" onClick={closePicker}>Отмена</button></div>
       </Modal>}
@@ -691,6 +760,26 @@ export function ScenarioEditor({ id, drafts, back, openHistory, initialRun }: { 
 
 type DataChoice = {value:string; label:string; group:string};
 
+const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,47}$/;
+/** Поля конверта, которые есть всегда (могут быть пустыми). */
+const ENVELOPE_ROOTS = new Set(['text','html','prompt','meta','program','programDetails','condition','photos','files','vars','outputs']);
+
+/** Подстановки {{ … }} в шаблоне, которых выше по цепочке нет: опечатка или нода не на своём месте. */
+function unknownTokens(value: string, choices: DataChoice[]) {
+  const variables = new Set(choices.filter((choice) => choice.value.startsWith('vars.')).map((choice) => choice.value.slice(5)));
+  const nodes = new Set(choices.filter((choice) => choice.value.startsWith('outputs.')).map((choice) => choice.value.split('.')[1]));
+  const problems: { token: string; reason: string }[] = [];
+  for (const match of value.matchAll(/\{\{\s*([^{}]*?)\s*\}\}/g)) {
+    const [root, name] = match[1].split('.');
+    const reason = !ENVELOPE_ROOTS.has(root) ? 'такого поля нет'
+      : root === 'vars' && name && !variables.has(name) ? 'переменная не задана выше по цепочке'
+      : root === 'outputs' && name && !nodes.has(name) ? 'эта нода не стоит выше по цепочке'
+      : '';
+    if (reason && !problems.some((problem) => problem.token === match[0])) problems.push({ token:match[0], reason });
+  }
+  return problems;
+}
+
 function inputChoices(nodeId: string, nodes: ScenarioFlowNode[], edges: FlowEdge[]): DataChoice[] {
   const choices: DataChoice[] = [];
   const upstream: ScenarioFlowNode[] = [];
@@ -709,6 +798,14 @@ function inputChoices(nodeId: string, nodes: ScenarioFlowNode[], edges: FlowEdge
   for (const [value,label] of [['text','Текущий текст'],['html','Текущий HTML'],['prompt','Текущее задание']]) {
     choices.push({value,label,group:'Вход этой ноды'});
   }
+  // Переменные доступны напрямую как {{ vars.имя }} — так их и предлагаем.
+  const variables = new Map<string, string>();
+  for (const node of [...upstream].reverse()) {
+    const names = node.data.kind === 'variables' ? Object.keys(node.data.config.values ?? {})
+      : node.data.kind === 'transform' && node.data.config.target === 'var' ? [String(node.data.config.variable ?? 'result')] : [];
+    for (const name of names.filter((name) => VARIABLE_NAME.test(name))) variables.set(name, node.data.title);
+  }
+  for (const [name, title] of variables) choices.push({value:'vars.' + name,label:name + ' · из «' + title + '»',group:'Переменные'});
   if (upstream.some((node) => node.data.kind === 'program_each' || node.data.config.from === 'program')) {
     for (const [value,label] of [['program','Карточка целиком (JSON)'],['meta.name','Название'],['meta.programId','ID программы'],
       ['meta.siteUrl','Ссылка на сайте'],['program.description','Описание карточки'],
@@ -746,11 +843,7 @@ function inputChoices(nodeId: string, nodes: ScenarioFlowNode[], edges: FlowEdge
     if (node.data.kind === 'template' && node.data.config.target === 'instruction') {
       choices.push({value:output + '.prompt',label:'Задание',group});
     }
-    if (node.data.kind === 'variables') {
-      for (const key of Object.keys(node.data.config.values ?? {}).filter((key) => /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key))) {
-        choices.push({value:output + '.vars.' + key,label:'Переменная · ' + key,group});
-      }
-    }
+    if (node.data.kind === 'switch') choices.push({value:output + '.text',label:'Текст на выходе',group});
   }
   return choices;
 }
@@ -769,17 +862,35 @@ function TemplateInput({ label,value,rows,placeholder,choices,change,hint,inline
     requestAnimationFrame(() => { field?.focus(); field?.setSelectionRange(start + token.length,start + token.length); });
   }
   const attributes = { 'aria-label':label,value,placeholder };
+  const picker = !!choices.length && <Dropdown aria-label={'Вставить данные в поле «' + label + '»'} value=""
+    placeholder={inline ? 'Данные' : 'Вставить данные'} search={choices.length > 12} choices={choices} onChange={insert}/>;
   return <div className="field scenario-template-field">
     {!inline && <span>{label}</span>}
-    {inline ? <input {...attributes} ref={(node) => { control.current = node; }}
-      onChange={(event) => change(event.target.value)}/> :
+    {inline ? <div className="template-inline">
+      <input {...attributes} ref={(node) => { control.current = node; }} onChange={(event) => change(event.target.value)}/>
+      {picker}
+    </div> : <>
       <textarea {...attributes} rows={rows} ref={(node) => { control.current = node; }}
-        onChange={(event) => change(event.target.value)}/>}
-    {!!choices.length && <Dropdown aria-label={'Вставить данные в поле «' + label + '»'} value="" placeholder="Вставить данные"
-      search={choices.length > 12} choices={choices} onChange={insert}/>}
-    {choices.filter((choice) => value.includes('{{ ' + choice.value + ' }}')).map((choice) =>
-      <small key={choice.value}>{choice.group} → {choice.label}</small>)}
+        onChange={(event) => change(event.target.value)}/>
+      {picker}
+    </>}
+    {!!choices.length && <TokenList value={value} choices={choices}/>}
     {hint && <small>{hint}</small>}
+  </div>;
+}
+
+/** Что подставится в шаблон: понятные подписи и предупреждения об опечатках. */
+function TokenList({ value, choices }: { value: string; choices: DataChoice[] }) {
+  const used = choices.filter((choice) => value.includes('{{ ' + choice.value + ' }}'));
+  const problems = unknownTokens(value, choices);
+  if (!used.length && !problems.length) return null;
+  return <div className="template-tokens">
+    {used.map((choice) => <span key={choice.value} className="template-token" title={choice.group + ' → ' + choice.label}>
+      <code>{choice.value}</code>{choice.group === 'Переменные' ? choice.label.replace(/^[^·]*· /, '') : choice.label}
+    </span>)}
+    {problems.map((problem) => <span key={problem.token} className="template-token warning" role="alert">
+      <code>{problem.token}</code>{problem.reason}
+    </span>)}
   </div>;
 }
 
@@ -902,12 +1013,29 @@ function FieldControl({ field, value, drafts, agents, nodeConfig, dataChoices, c
     const chosen: Picture[] = Array.isArray(value) ? value : [];
     const platform = String(nodeConfig.platform ?? 'site');
     return <div className="stack">
-      <PhotoSearch key={platform} platform={platform} initial="" only="unsplash" chosen={chosen} max={12}
+      <PhotoSearch key={platform} platform={platform} initial="" chosen={chosen} max={12}
         select={(photo) => change([...chosen, photo])}/>
       {!!chosen.length && <ul className="plain-list">{chosen.map((photo) => <li key={photo.id}>
         <div><strong>{photo.title}</strong><small>{photoCredit(photo)}</small></div>
         <button type="button" className="icon danger" aria-label={'Убрать ' + photo.title} onClick={() => change(chosen.filter((item) => item.id !== photo.id))}><X size={15}/></button>
       </li>)}</ul>}
+    </div>;
+  }
+  if (field.type === 'cases') {
+    const cases = Array.isArray(value) ? value.map((item) => String(item ?? '')) : [];
+    return <div className="field">{field.label}
+      <div className="case-rows">
+        {cases.map((item, index) => <div className="case-row" key={index}>
+          <span className="case-index" aria-hidden="true">{index + 1}</span>
+          <input value={item} aria-label={'Вариант ' + (index + 1)} placeholder="Значение"
+            onChange={(event) => change(cases.map((current, position) => position === index ? event.target.value : current))}/>
+          <button type="button" className="icon danger" title="Убрать вариант" aria-label={'Убрать вариант ' + (index + 1)}
+            disabled={cases.length <= 1} onClick={() => change(cases.filter((_, position) => position !== index))}><X size={15}/></button>
+        </div>)}
+        <div className="case-row case-default"><span className="case-index" aria-hidden="true">·</span><span>иначе — если ничего не подошло</span></div>
+        <button type="button" className="button compact" disabled={cases.length >= MAX_CASES} onClick={() => change([...cases, ''])}>Добавить вариант</button>
+      </div>
+      {hint}
     </div>;
   }
   if (field.type === 'select') {
@@ -954,11 +1082,16 @@ function FieldControl({ field, value, drafts, agents, nodeConfig, dataChoices, c
         <div className="map-rows">
           {entries.map(([key, item], index) => (
             <div className="map-row" key={index}>
-              <input value={key} aria-label={variable ? 'Имя переменной' : 'Поле'} onChange={(event) => {
+              <label className={'map-key' + (variable ? ' variable' : '')}>
+              {variable && <span aria-hidden="true">vars.</span>}
+              <input value={key} aria-label={variable ? 'Имя переменной' : 'Поле'} spellCheck={false}
+                aria-invalid={variable && !VARIABLE_NAME.test(key)} className={variable && !VARIABLE_NAME.test(key) ? 'invalid' : undefined}
+                onChange={(event) => {
                 const name = event.target.value;
                 if (name !== key && Object.hasOwn(map, name)) return;
                 change(Object.fromEntries(entries.map(([current, currentValue]) => [current === key ? name : current, currentValue])));
               }} />
+              </label>
               <TemplateInput label="Шаблон значения" value={String(item)} choices={dataChoices}
                 change={(value) => change({ ...map, [key]: value })} inline/>
               <button type="button" className="icon danger" title="Убрать поле" onClick={() => {
@@ -977,6 +1110,12 @@ function FieldControl({ field, value, drafts, agents, nodeConfig, dataChoices, c
             {variable ? 'Добавить переменную' : 'Добавить поле'}
           </button>
         </div>
+        {variable && entries.some(([key]) => !VARIABLE_NAME.test(key)) &&
+          <small className="field-error">Имя переменной: латинские буквы, цифры и _, не с цифры.</small>}
+        {variable && entries.some(([key]) => VARIABLE_NAME.test(key)) && <div className="template-tokens">
+          {entries.filter(([key]) => VARIABLE_NAME.test(key)).map(([key]) =>
+            <span key={key} className="template-token"><code>{'{{ vars.' + key + ' }}'}</code>в следующих нодах</span>)}
+        </div>}
         {hint}
       </div>
     );

@@ -54,6 +54,20 @@ const STEP_INPUT_LIMIT: usize = 32 * 1024;
 /// Шаги давно законченных прогонов удаляем, даже если сценарий больше не запускают.
 const STEP_DAYS: i64 = 7;
 const MAX_PHOTOS: usize = 12;
+/// Сколько веток может быть у «Развилки» (плюс ветка «иначе»).
+const MAX_CASES: usize = 6;
+const CASE_PORTS: [&str; MAX_CASES] = ["case1", "case2", "case3", "case4", "case5", "case6"];
+const DEFAULT_PORT: &str = "default";
+const TRANSFORM_OPERATIONS: &[&str] = &["strip_html", "collapse", "truncate", "replace", "json_field", "count"];
+/// Фотобанки, которые «Прогулки» больше не используют: фото берём только с Wikimedia Commons.
+const RETIRED_PHOTO_SOURCES: &[&str] = &["pexels", "unsplash"];
+
+fn retired_photo_source(node: &Node) -> String {
+    format!(
+        "В ноде «{}» выбран Pexels или Unsplash, они больше не используются. Выберите Wikimedia Commons.",
+        node_name(node)
+    )
+}
 /// Планировщик просыпается раз в полминуты: минута не проскочит, а пропущенное не догоняем.
 const SCHEDULE_TICK: Duration = Duration::from_secs(30);
 const KINDS: &[&str] = &[
@@ -65,6 +79,9 @@ const KINDS: &[&str] = &[
     "variables",
     "agent",
     "condition",
+    "switch",
+    "transform",
+    "stop",
     "approval",
     "photo",
     "draft",
@@ -103,9 +120,42 @@ struct NodeOutputs {
 }
 
 // A JSON null is a valid field value. Wrap it so it can also survive a checkpoint.
+// Значение общее (Arc): при переборе программ «зерно» пакета копируется на каждую
+// карточку, и строки вроде каталога админки не должны дублироваться.
 #[derive(Clone, Deserialize, Serialize)]
 struct OutputValue {
-    value: Value,
+    value: Arc<Value>,
+    /// Длина значения в JSON. Считается один раз: проверка лимита конверта идёт
+    /// на каждом шаге и строке журнала, а значения (каталог админки) бывают по мегабайту.
+    #[serde(skip)]
+    size: std::sync::OnceLock<usize>,
+}
+
+impl OutputValue {
+    fn new(value: Value) -> Self {
+        Self { value: Arc::new(value), size: std::sync::OnceLock::new() }
+    }
+
+    fn json_len(&self) -> usize {
+        *self.size.get_or_init(|| json_len(&*self.value))
+    }
+}
+
+/// Точная длина JSON без сборки строки.
+fn json_len(value: &impl Serialize) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 impl NodeOutputs {
@@ -116,14 +166,14 @@ impl NodeOutputs {
                 let existing = self
                     .values
                     .iter()
-                    .position(|saved| saved.as_ref().is_some_and(|saved| saved.value == value));
+                    .position(|saved| saved.as_ref().is_some_and(|saved| *saved.value == value));
                 let index = if let Some(index) = existing {
                     index
                 } else if let Some(index) = self.values.iter().position(Option::is_none) {
-                    self.values[index] = Some(OutputValue { value });
+                    self.values[index] = Some(OutputValue::new(value));
                     index
                 } else {
-                    self.values.push(Some(OutputValue { value }));
+                    self.values.push(Some(OutputValue::new(value)));
                     self.values.len() - 1
                 };
                 (key, index)
@@ -147,6 +197,17 @@ impl NodeOutputs {
         while self.values.last().is_some_and(Option::is_none) {
             self.values.pop();
         }
+    }
+
+    /// Длина `serde_json::to_string(self)` без повторной сериализации значений.
+    fn json_len(&self) -> usize {
+        let values: usize = self.values.iter().map(|slot| match slot {
+            // {"value":…}
+            Some(saved) => 10 + saved.json_len(),
+            None => 4,
+        }).sum();
+        // {"nodes":…,"values":[…]}
+        9 + json_len(&self.nodes) + 11 + values + self.values.len().saturating_sub(1) + 2
     }
 
     fn expand(&self, copy: impl Fn(&Value) -> Value) -> Value {
@@ -562,10 +623,12 @@ impl Scenarios {
                 rows.collect::<rusqlite::Result<Vec<_>>>().ok()
             })
             .unwrap_or_default();
-        for id in ids {
-            prune_steps(&self.ctx, Some(&id));
-        }
+        // Общая уборка один раз, затем лимит последних прогонов по каждому сценарию.
+        prune_orphan_steps(&self.ctx);
         prune_steps(&self.ctx, None);
+        for id in ids {
+            prune_scenario_steps(&self.ctx, &id);
+        }
     }
 
     // ── Сценарии ────────────────────────────────────────────────────────────
@@ -574,18 +637,16 @@ impl Scenarios {
         let tz = cron::timezone().ok();
         let connection = self.ctx.store.connection()?;
         let mut statement = connection.prepare(
-            "SELECT id,name,schedule,enabled,revision,updated,graph,
-                    (SELECT status FROM runs WHERE scenario_id=scenarios.id ORDER BY started DESC LIMIT 1),
-                    (SELECT started FROM runs WHERE scenario_id=scenarios.id ORDER BY started DESC LIMIT 1),
-                    (SELECT error FROM runs WHERE scenario_id=scenarios.id ORDER BY started DESC LIMIT 1)
-             FROM scenarios ORDER BY updated DESC",
+            "SELECT s.id,s.name,s.schedule,s.enabled,s.revision,s.updated,
+                    COALESCE(CASE WHEN json_valid(s.graph) AND json_type(s.graph,'$.nodes')='array'
+                                  THEN json_array_length(s.graph,'$.nodes') END,0),
+                    r.status,r.started,r.error
+             FROM scenarios s
+             LEFT JOIN runs r ON r.rowid=(SELECT rowid FROM runs WHERE scenario_id=s.id ORDER BY started DESC LIMIT 1)
+             ORDER BY s.updated DESC",
         )?;
         let rows = statement.query_map([], |row| {
-            let graph: String = row.get(6)?;
-            let nodes = serde_json::from_str::<Value>(&graph)
-                .ok()
-                .and_then(|graph| graph["nodes"].as_array().map(Vec::len))
-                .unwrap_or(0);
+            let nodes = row.get::<_, i64>(6)?;
             let schedule: Option<String> = row.get(2)?;
             let enabled = row.get::<_, i64>(3)? != 0;
             let next = match (enabled, schedule.as_deref(), tz) {
@@ -822,20 +883,71 @@ impl Scenarios {
                 ]
             },
             {
+                "type": "switch", "title": "Развилка", "icon": "route",
+                "summary": "Ведёт цепочку по одной из нескольких веток в зависимости от значения",
+                "config": [
+                    {"key":"value","label":"Что сравниваем","type":"template","rows":1,"default":"{{ meta.kind }}",
+                     "hint":"Например, {{ meta.kind }} — тип программы или {{ vars.season }} — ваша переменная."},
+                    {"key":"mode","label":"Как сравниваем","type":"select","default":"equals",
+                     "options":[{"value":"equals","label":"Совпадает"},{"value":"contains","label":"Содержит"},
+                                {"value":"starts","label":"Начинается с"}]},
+                    {"key":"cases","label":"Ветки","type":"cases","default":["excursion","tour"],
+                     "hint":"До 6 вариантов, регистр не важен. Если ни один не подошёл, цепочка идёт по ветке «иначе»."}
+                ]
+            },
+            {
+                "type": "transform", "title": "Обработка текста", "icon": "wand",
+                "summary": "Чистит, обрезает, заменяет или достаёт поле из JSON без агента",
+                "config": [
+                    {"key":"operation","label":"Что сделать","type":"select","default":"strip_html",
+                     "options":[{"value":"strip_html","label":"Убрать HTML-теги"},
+                                {"value":"collapse","label":"Убрать лишние пробелы и пустые строки"},
+                                {"value":"truncate","label":"Обрезать до N знаков"},
+                                {"value":"replace","label":"Найти и заменить"},
+                                {"value":"json_field","label":"Взять поле из JSON"},
+                                {"value":"count","label":"Посчитать знаки или слова"}]},
+                    {"key":"input","label":"Что обрабатываем","type":"template","rows":2,"default":"{{ text }}"},
+                    {"key":"limit","label":"Сколько знаков оставить","type":"number","default":160,"when":{"operation":"truncate"},
+                     "hint":"Режем по границе слова и ставим «…»."},
+                    {"key":"find","label":"Что найти","type":"text","when":{"operation":"replace"}},
+                    {"key":"replacement","label":"На что заменить","type":"template","rows":1,"when":{"operation":"replace"}},
+                    {"key":"regex","label":"Как искать","type":"select","default":"text","when":{"operation":"replace"},
+                     "options":[{"value":"text","label":"Точный текст"},{"value":"regex","label":"Регулярное выражение"}]},
+                    {"key":"path","label":"Путь к полю","type":"text","when":{"operation":"json_field"},
+                     "hint":"Например, seo.title или items.0.name. Обёртку ```json от агента можно не убирать."},
+                    {"key":"unit","label":"Что считать","type":"select","default":"chars","when":{"operation":"count"},
+                     "options":[{"value":"chars","label":"Знаки"},{"value":"words","label":"Слова"}]},
+                    {"key":"target","label":"Куда записать","type":"select","default":"text",
+                     "options":[{"value":"text","label":"В текущий текст"},{"value":"var","label":"В переменную"}]},
+                    {"key":"variable","label":"Имя переменной","type":"text","default":"result","when":{"target":"var"},
+                     "hint":"Дальше вставляйте как {{ vars.result }}."}
+                ]
+            },
+            {
+                "type": "stop", "title": "Завершить", "icon": "flag",
+                "summary": "Пропускает программу, заканчивает прогон или останавливает его с ошибкой",
+                "config": [
+                    {"key":"action","label":"Что сделать","type":"select","default":"skip",
+                     "options":[{"value":"skip","label":"Перейти к следующей программе"},
+                                {"value":"finish","label":"Закончить прогон"},
+                                {"value":"fail","label":"Остановить с ошибкой"}]},
+                    {"key":"message","label":"Сообщение","type":"template","rows":2,
+                     "placeholder":"Например: у «{{ meta.name }}» нет описания",
+                     "hint":"Попадёт в журнал прогона, а при остановке с ошибкой — в текст ошибки."}
+                ]
+            },
+            {
                 "type": "photo", "title": "Фото", "icon": "camera",
                 "summary": "Подбирает фотографии по запросу и кладёт в конверт",
                 "config": [
                     {"key": "source", "label": "Откуда", "type": "select", "default": "commons",
                      "options": [{"value": "commons", "label": "Wikimedia Commons"},
-                                 {"value": "pexels", "label": "Pexels"},
-                                 {"value": "unsplash", "label": "Unsplash"},
                                  {"value": "local", "label": "Локальные загрузки"}]},
                     {"key": "query", "label": "Запрос", "type": "template", "rows": 2,
-                     "hint": "{{ text }} подставит запрос от агента. Для поиска прямо по названию программы используйте {{ meta.name }}.", "when": {"source": ["commons", "pexels"]}},
+                     "hint": "{{ text }} подставит запрос от агента. Для поиска прямо по названию программы используйте {{ meta.name }}.", "when": {"source": "commons"}},
                     {"key": "platform", "label": "Площадка", "type": "select", "default": "site",
                      "options": [{"value": "site", "label": "Сайт"}, {"value": "dzen", "label": "Дзен"}],
-                     "when": {"source": ["commons", "pexels", "unsplash"]}},
-                    {"key": "photos", "label": "Кадры Unsplash", "type": "photos", "when": {"source": "unsplash"}},
+                     "when": {"source": "commons"}},
                     {"key": "limit", "label": "Сколько фото", "type": "number", "default": 6,
                      "hint": "До 12 штук"}
                 ]
@@ -1621,47 +1733,67 @@ fn step_input(envelope: &Envelope) -> String {
         "photos":envelope.program_details.get("photos").is_some(),
         "sections":envelope.program_details.get("routes").is_some()
     });
-    // History retains the first five pending cards. Avoid serializing the rest just to trim it.
-    let batch = envelope.batch.as_deref().map(|batch| {
-        let mut seed = json!(batch.seed);
-        seed["outputs"] = batch.seed.outputs.expand(|value| shorten(value, STEP_PREVIEW));
-        json!({
-            "node": batch.node,
-            "pending": batch.pending.iter().take(5).collect::<Vec<_>>(),
-            "seed": seed,
-        })
-    });
-    let preview = json!({
-        "meta": envelope.meta,
-        "text": take_chars(&envelope.text, STEP_PREVIEW),
-        "html": take_chars(&envelope.html, STEP_PREVIEW),
-        "prompt": take_chars(&envelope.prompt, STEP_PREVIEW),
-        "vars": envelope.vars,
-        "outputs": envelope.outputs.expand(|value| shorten(value, STEP_PREVIEW)),
-        "program": shorten(&envelope.program, STEP_PREVIEW),
-        "reloadProgramDetails": details_to_reload,
-        "condition": envelope.condition_result,
-        "batch": shorten(&batch.unwrap_or(Value::Null), STEP_PREVIEW),
-        "photos": shorten(&json!(envelope.photos), STEP_PREVIEW),
-        "files": shorten(&json!(envelope.files), STEP_PREVIEW),
-        "log": envelope.log,
-        "write": envelope.write,
-        "shortened": true
-    });
-    let text = serde_json::to_string(&preview).unwrap_or_else(|_| "null".into());
-    if text.len() <= STEP_INPUT_LIMIT {
-        return text;
+    // Вход шага нужен истории и «Повтору с шага». Укорачиваем строки постепенно, пока
+    // снимок не влезет в лимит: так переменные, выходы нод и очередь перебора сохраняются
+    // даже при переборе большого каталога, а не обрезаются до одного текста.
+    for limit in [STEP_PREVIEW, 500, 150] {
+        let preview = step_preview(envelope, &details_to_reload, limit);
+        // Счётчик прерывается на превышении, поэтому слишком большой уровень почти ничего не стоит.
+        if !json_exceeds(&preview, STEP_INPUT_LIMIT) {
+            return preview.to_string();
+        }
     }
     // Совсем тяжёлый случай: оставляем только то, без чего историю шага не прочитать.
-    serde_json::to_string(&json!({
+    json!({
         "meta": envelope.meta,
         "text": take_chars(&envelope.text, STEP_PREVIEW),
         "log": envelope.log,
         "reloadProgramDetails": details_to_reload,
         "shortened": true,
         "cut": true
-    }))
-    .unwrap_or_else(|_| "null".into())
+    })
+    .to_string()
+}
+
+fn step_preview(envelope: &Envelope, details_to_reload: &Value, limit: usize) -> Value {
+    // History retains the first five pending cards. Avoid serializing the rest just to trim it.
+    let batch = envelope.batch.as_deref().map(|batch| {
+        let seed = &batch.seed;
+        json!({
+            "node": batch.node,
+            "pending": batch.pending.iter().take(5).collect::<Vec<_>>(),
+            "seed": {
+                "meta": shorten(&seed.meta, limit),
+                "text": take_chars(&seed.text, limit),
+                "html": take_chars(&seed.html, limit),
+                "prompt": take_chars(&seed.prompt, limit),
+                "vars": seed.vars.iter().map(|(key, value)| (key.clone(), json!(take_chars(value, limit)))).collect::<Map<_, _>>(),
+                "outputs": seed.outputs.expand(|value| shorten(value, limit)),
+                "program": shorten(&seed.program, limit),
+                "programDetails": shorten(&seed.program_details, limit),
+                "condition": shorten(&seed.condition_result, limit),
+                "photos": shorten(&json!(seed.photos), limit),
+                "files": [], "log": [],
+            },
+        })
+    });
+    json!({
+        "meta": envelope.meta,
+        "text": take_chars(&envelope.text, limit),
+        "html": take_chars(&envelope.html, limit),
+        "prompt": take_chars(&envelope.prompt, limit),
+        "vars": envelope.vars.iter().map(|(key, value)| (key.clone(), json!(take_chars(value, limit)))).collect::<Map<_, _>>(),
+        "outputs": envelope.outputs.expand(|value| shorten(value, limit)),
+        "program": shorten(&envelope.program, limit),
+        "reloadProgramDetails": details_to_reload,
+        "condition": envelope.condition_result,
+        "batch": batch.unwrap_or(Value::Null),
+        "photos": shorten(&json!(envelope.photos), limit),
+        "files": shorten(&json!(envelope.files), limit),
+        "log": envelope.log,
+        "write": envelope.write,
+        "shortened": true
+    })
 }
 
 /// Рекурсивно урезает строки и длинные массивы: в истории шага нужен смысл, а не весь ответ админки.
@@ -1688,15 +1820,39 @@ fn shorten(value: &Value, limit: usize) -> Value {
 /// Чистим шаги прогонов, которые больше не нужны.
 /// Сценарий задан — держим KEEP_STEP_RUNS последних прогонов, остальное удаляем сразу.
 fn prune_steps(ctx: &Ctx, scenario_id: Option<&str>) {
+    if let Some(scenario_id) = scenario_id {
+        prune_scenario_steps(ctx, scenario_id);
+    }
     let Ok(connection) = ctx.store.connection() else {
         return;
     };
-    // Шаги без прогона: сценарий удалили или историю подрезали.
+    // Хвосты давно законченных прогонов — даже у сценариев, которые больше не запускают.
     let _ = connection.execute(
-        "DELETE FROM run_steps WHERE run_id NOT IN (SELECT id FROM runs)",
-        [],
+        "DELETE FROM run_steps WHERE run_id IN (
+             SELECT id FROM runs
+             WHERE finished IS NOT NULL AND finished < strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)
+         )",
+        rusqlite::params![format!("-{STEP_DAYS} days")],
     );
-    if let Some(scenario_id) = scenario_id {
+}
+
+/// Шаги без прогона остаются только от старых версий без каскадного удаления.
+/// Это полный проход по таблице, поэтому он выполняется один раз при старте.
+fn prune_orphan_steps(ctx: &Ctx) {
+    if let Ok(connection) = ctx.store.connection() {
+        let _ = connection.execute(
+            "DELETE FROM run_steps WHERE run_id NOT IN (SELECT id FROM runs)",
+            [],
+        );
+    }
+}
+
+/// Шаги держим только у последних KEEP_STEP_RUNS прогонов сценария.
+fn prune_scenario_steps(ctx: &Ctx, scenario_id: &str) {
+    let Ok(connection) = ctx.store.connection() else {
+        return;
+    };
+    {
         let _ = connection.execute(
             "DELETE FROM run_steps WHERE run_id IN (
                  SELECT id FROM runs WHERE scenario_id=?1 AND id NOT IN (
@@ -1706,14 +1862,6 @@ fn prune_steps(ctx: &Ctx, scenario_id: Option<&str>) {
             rusqlite::params![scenario_id, KEEP_STEP_RUNS],
         );
     }
-    // Хвосты давно законченных прогонов — даже у сценариев, которые больше не запускают.
-    let _ = connection.execute(
-        "DELETE FROM run_steps WHERE run_id IN (
-             SELECT id FROM runs
-             WHERE finished IS NOT NULL AND finished < strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)
-         )",
-        rusqlite::params![format!("-{STEP_DAYS} days")],
-    );
 }
 
 /// То же, но сценарий берём по прогону: движок знает только идентификатор прогона.
@@ -1772,22 +1920,26 @@ fn plan(graph: &Graph) -> Result<Plan> {
         if edge.from == edge.to {
             return Err(Error::bad("Нода не может ссылаться на саму себя"));
         }
-        if let Some(port) = edge.port.as_deref() {
-            if from.kind != "condition" {
-                return Err(Error::bad("Порт выхода бывает только у ноды «Условие»"));
+        let ports = node_ports(from);
+        match (&ports, edge.port.as_deref()) {
+            (None, Some(_)) => {
+                return Err(Error::bad("Порт выхода бывает только у «Условия» и «Развилки»"));
             }
-            if !["true", "false"].contains(&port) {
-                return Err(Error::bad("У условия только два выхода: true и false"));
+            (Some(ports), _) if ports.is_empty() => {
+                return Err(Error::bad(format!("После «{}» цепочка не продолжается", node_name(from))));
             }
-        } else if from.kind == "condition" {
-            return Err(Error::bad(
-                "У связи из условия выберите ветку: true или false",
-            ));
+            (Some(_), None) => {
+                return Err(Error::bad(format!("У связи из «{}» выберите ветку", node_name(from))));
+            }
+            (Some(ports), Some(port)) if !ports.contains(&port) => {
+                return Err(Error::bad(format!("У «{}» нет такой ветки", node_name(from))));
+            }
+            _ => {}
         }
         let exits = outgoing.entry(edge.from.as_str()).or_default();
-        if from.kind == "condition" {
+        if ports.is_some() {
             if exits.iter().any(|done| done.port == edge.port) {
-                return Err(Error::bad("У условия этот выход уже подключён"));
+                return Err(Error::bad(format!("У «{}» этот выход уже подключён", node_name(from))));
             }
         } else if !exits.is_empty() {
             return Err(Error::bad(
@@ -1806,9 +1958,9 @@ fn plan(graph: &Graph) -> Result<Plan> {
         if node.kind == "program_each" && !outgoing.contains_key(node.id.as_str()) {
             return Err(Error::bad("Подключите действия после перебора программ"));
         }
-        if node.kind == "condition" && !outgoing.contains_key(node.id.as_str()) {
+        if matches!(node.kind.as_str(), "condition" | "switch") && !outgoing.contains_key(node.id.as_str()) {
             return Err(Error::bad(format!(
-                "У условия «{}» не подключён ни один выход",
+                "У «{}» не подключён ни один выход",
                 node_name(node)
             )));
         }
@@ -1839,7 +1991,9 @@ fn plan(graph: &Graph) -> Result<Plan> {
             .get(current)
             .map(|exits| {
                 let mut exits = exits.clone();
-                exits.sort_by_key(|edge| u8::from(edge.port.as_deref() == Some("false")));
+                // Ветки идут в порядке выходов ноды: да, нет; варианты развилки, затем «иначе».
+                let ports = node_ports(index[current]).unwrap_or_default();
+                exits.sort_by_key(|edge| edge.port.as_deref().and_then(|port| ports.iter().position(|item| *item == port)));
                 exits
                     .iter()
                     .map(|edge| edge.to.as_str())
@@ -1863,6 +2017,48 @@ fn plan(graph: &Graph) -> Result<Plan> {
         edges: graph.edges.clone(),
         limits: graph.limits.clone(),
     })
+}
+
+/// Варианты «Развилки» в порядке веток.
+fn switch_cases(config: &Value) -> Vec<String> {
+    config["cases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|case| !case.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Именованные выходы ноды. `None` — один обычный выход без имени,
+/// пустой список — у ноды выходов нет («Завершить»).
+fn node_ports(node: &Node) -> Option<Vec<&'static str>> {
+    match node.kind.as_str() {
+        "condition" => Some(vec!["true", "false"]),
+        "switch" => {
+            let count = switch_cases(&node.config).len().min(MAX_CASES);
+            Some(CASE_PORTS[..count].iter().copied().chain([DEFAULT_PORT]).collect())
+        }
+        "stop" => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// Подпись ветки для журнала: «да», «нет», вариант развилки или «иначе».
+fn port_label(node: &Node, port: &str) -> String {
+    match (node.kind.as_str(), port) {
+        ("condition", "true") => "да".into(),
+        ("condition", "false") => "нет".into(),
+        ("switch", DEFAULT_PORT) => "иначе".into(),
+        ("switch", port) => CASE_PORTS
+            .iter()
+            .position(|case| *case == port)
+            .and_then(|index| switch_cases(&node.config).get(index).cloned())
+            .unwrap_or_else(|| port.to_owned()),
+        _ => port.to_owned(),
+    }
 }
 
 fn node_name(node: &Node) -> String {
@@ -1945,27 +2141,70 @@ fn validate_node(node: &Node) -> Result<()> {
             }
         }
         "approval" => {}
+        "switch" => {
+            if node.config["value"].as_str().is_none_or(|value| value.trim().is_empty()) {
+                return Err(Error::bad(format!("У «{}» укажите, что сравниваем", node_name(node))));
+            }
+            if !["equals", "contains", "starts"].contains(&node.config["mode"].as_str().unwrap_or("equals")) {
+                return Err(Error::bad("Выберите, как сравнивать значение"));
+            }
+            let cases = switch_cases(&node.config);
+            if cases.is_empty() || cases.len() > MAX_CASES {
+                return Err(Error::bad(format!("У «{}» укажите от 1 до {MAX_CASES} веток", node_name(node))));
+            }
+            let mut seen = HashSet::new();
+            for case in &cases {
+                if case.chars().count() > 200 || !seen.insert(case.to_lowercase()) {
+                    return Err(Error::bad(format!("Ветки «{}» должны быть разными и не длиннее 200 знаков", node_name(node))));
+                }
+            }
+        }
+        "transform" => {
+            let operation = node.config["operation"].as_str().unwrap_or("strip_html");
+            if !TRANSFORM_OPERATIONS.contains(&operation) {
+                return Err(Error::bad("Выберите, что сделать с текстом"));
+            }
+            match operation {
+                "truncate" if !transform_limit(&node.config).is_some_and(|limit| (1..=100_000).contains(&limit)) => {
+                    return Err(Error::bad("Укажите, сколько знаков оставить: от 1 до 100 000"));
+                }
+                "replace" => {
+                    let find = node.config["find"].as_str().unwrap_or_default();
+                    if find.is_empty() || find.chars().count() > 500 {
+                        return Err(Error::bad("Укажите, что найти (до 500 знаков)"));
+                    }
+                    if node.config["regex"] == "regex" {
+                        transform_regex(find)?;
+                    }
+                }
+                "json_field" if node.config["path"].as_str().is_none_or(|path| path.trim().is_empty()) => {
+                    return Err(Error::bad("Укажите путь к полю JSON, например seo.title"));
+                }
+                _ => {}
+            }
+            if node.config["target"] == "var" {
+                let name = node.config["variable"].as_str().unwrap_or_default();
+                variable_values(&json!({"values": {name: ""}}))?;
+            }
+        }
+        "stop" => {
+            if !["skip", "finish", "fail"].contains(&node.config["action"].as_str().unwrap_or("skip")) {
+                return Err(Error::bad("Выберите, как завершить"));
+            }
+        }
         "photo" => {
             let source = text("source");
-            if !["commons", "pexels", "unsplash", "local"].contains(&source.as_str()) {
+            if RETIRED_PHOTO_SOURCES.contains(&source.as_str()) {
+                return Err(Error::bad(retired_photo_source(node)));
+            }
+            if !["commons", "local"].contains(&source.as_str()) {
                 return Err(Error::bad("У ноды фото выберите источник"));
             }
-            if ["commons", "pexels"].contains(&source.as_str()) && text("query").trim().is_empty() {
+            if source == "commons" && text("query").trim().is_empty() {
                 return Err(Error::bad(format!(
                     "У ноды фото «{}» пустой запрос",
                     node_name(node)
                 )));
-            }
-            if source == "unsplash"
-                && !node.config["photos"].as_array().is_some_and(|photos| {
-                    !photos.is_empty()
-                        && photos.len() <= MAX_PHOTOS
-                        && photos.iter().all(crate::photos::valid_unsplash_selection)
-                })
-            {
-                return Err(Error::bad(
-                    "Выберите от 1 до 12 кадров Unsplash в настройках ноды",
-                ));
             }
             let limit = node.config["limit"].as_u64().unwrap_or(6);
             if limit == 0 || limit > MAX_PHOTOS as u64 {
@@ -2060,6 +2299,8 @@ async fn engine(
         .unwrap_or_default() as usize;
     let mut current = start;
     let mut last_broadcast = None::<Instant>;
+    // Первый шаг текущей программы перебора: входы прошлых программ сжимаем.
+    let mut iteration_from = None::<usize>;
 
     while let Some(node_id) = current.take() {
         let Some(node) = plan.node(&node_id) else {
@@ -2078,6 +2319,12 @@ async fn engine(
         }
         seq += 1;
         envelope.step_logs.clear();
+        if node.kind == "program_each" {
+            if let Some(from) = iteration_from {
+                compact_step_inputs(&ctx, &run_id, from, seq);
+            }
+            iteration_from = Some(seq);
+        }
         if let Err(error) = step_start(&ctx, &run_id, node, seq, &envelope) {
             status = "error";
             failure = Some(error.1);
@@ -2100,6 +2347,40 @@ async fn engine(
                 }
             }
             break;
+        }
+
+        // «Завершить» тоже обрабатывает движок: оно решает, куда идти дальше.
+        if node.kind == "stop" {
+            let action = node.config["action"].as_str().unwrap_or("skip");
+            let message = render(node.config["message"].as_str().unwrap_or_default(), &Fields(&envelope)).trim().to_owned();
+            let line = match action {
+                "fail" => "остановлено с ошибкой",
+                "finish" => "прогон закончен досрочно",
+                _ if envelope.batch.as_ref().is_some_and(|batch| !batch.pending.is_empty()) => "программа пропущена",
+                _ => "прогон закончен",
+            };
+            push_log(&mut envelope, if message.is_empty() { format!("«{}»: {line}", node_name(node)) } else { format!("«{}»: {line} — {message}", node_name(node)) });
+            envelope.outputs.insert(&node.id, node_output(&envelope));
+            let output = step_output(node, &envelope, None);
+            if action == "fail" {
+                let error = if message.is_empty() { format!("Прогон остановлен нодой «{}»", node_name(node)) } else { message };
+                let _ = step_finish(&ctx, &run_id, seq, "error", &output, Some(&error));
+                status = "error";
+                failure = Some(error);
+                break;
+            }
+            let _ = step_finish(&ctx, &run_id, seq, "done", &output, None);
+            if action == "finish" {
+                if let Some(batch) = envelope.batch.as_mut() {
+                    batch.pending.clear();
+                }
+                break;
+            }
+            current = batch_next(&envelope);
+            if let Some(next) = current.as_deref() {
+                persist_progress(&ctx, &run_id, next, &envelope);
+            }
+            continue;
         }
 
         let mut skip_write = false;
@@ -2140,9 +2421,7 @@ async fn engine(
         match outcome {
             Ok(Ok(port)) => {
                 envelope.outputs.insert(&node.id, node_output(&envelope));
-                if serde_json::to_vec(&envelope.outputs)
-                    .map_or(true, |value| value.len() > ENVELOPE_LIMIT)
-                {
+                if envelope.outputs.json_len() > ENVELOPE_LIMIT {
                     let message = "Выходы нод слишком объёмные. Сократите исходные данные.";
                     let _ = step_finish(&ctx, &run_id, seq, "error", &json!({}), Some(message));
                     envelope.outputs.nodes.remove(&node.id);
@@ -2157,12 +2436,10 @@ async fn engine(
                     Some(port) => plan.next_id(&node.id, Some(port)),
                     None => plan.next_id(&node.id, None),
                 };
-                if port.is_some() && current.is_none() {
-                    let label = port.unwrap_or_default();
-                    push_log(
-                        &mut envelope,
-                        format!("ветка «{label}» не подключена — прогон закончен"),
-                    );
+                if let Some(port) = port.filter(|_| current.is_none()) {
+                    let label = port_label(node, port);
+                    let end = if batch_next(&envelope).is_some() { "переходим к следующей программе" } else { "прогон закончен" };
+                    push_log(&mut envelope, format!("ветка «{label}» не подключена — {end}"));
                 }
                 if current.is_none() {
                     current = batch_next(&envelope);
@@ -2292,6 +2569,9 @@ async fn execute(
         "draft" => push_log(envelope, "Устаревший шаг сохранения черновика пропущен".into()),
         "export" => export(ctx, run_id, &node.config, envelope, dry)?,
         "condition" => return Ok(Some(condition(&node.config, envelope)?)),
+        "switch" => return Ok(Some(switch(node, envelope))),
+        "transform" => transform(&node.config, envelope)?,
+        "stop" => return Err(Error::bad("Завершение обрабатывается движком")),
         "approval" => return Err(Error::bad("Подтверждение обрабатывается движком")),
         other => return Err(Error::bad(format!("Неизвестная нода сценария: {other}"))),
     }
@@ -2465,7 +2745,7 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
                 }
             }
         } else {
-            let source = render(node.config["names"].as_str().unwrap_or("{{ text }}"), &fields(envelope));
+            let source = render(node.config["names"].as_str().unwrap_or("{{ text }}"), &Fields(envelope));
             if dry && source.contains("[dry-run]") {
                 return Err(Error::bad("Для холостого перебора укажите названия напрямую. В холостом режиме агент не запускается."));
             }
@@ -2490,7 +2770,7 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
                 }
             }
         }
-        Box::new(ProgramBatch {node:node.id.clone(),pending,seed:envelope.clone()})
+        Box::new(ProgramBatch {node:node.id.clone(),pending,seed:batch_seed(envelope)})
     };
     let target = batch.pending.pop_front().ok_or_else(|| Error::bad("Нет программ для перебора"))?;
     let files = std::mem::take(&mut envelope.files);
@@ -2504,6 +2784,30 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
     Ok(())
 }
 
+/// «Зерно» пакета: с него начинается каждая программа перебора. Поля, которые
+/// `set_program` всё равно перезапишет (текст, HTML, карточка), а также журнал и файлы,
+/// которые переносятся отдельно, в зерне не храним: иначе каталог админки (до мегабайта)
+/// копировался бы на каждую карточку и попадал в историю каждого шага.
+fn batch_seed(envelope: &Envelope) -> Envelope {
+    Envelope {
+        meta: Value::Null,
+        text: String::new(),
+        html: String::new(),
+        program: Value::Null,
+        program_details: Value::Null,
+        files: Vec::new(),
+        log: Vec::new(),
+        step_logs: Vec::new(),
+        batch: None,
+        write: None,
+        prompt: envelope.prompt.clone(),
+        vars: envelope.vars.clone(),
+        photos: envelope.photos.clone(),
+        outputs: envelope.outputs.clone(),
+        condition_result: envelope.condition_result.clone(),
+    }
+}
+
 fn prepare_program_write(node: &Node, envelope: &mut Envelope) -> Result<Option<String>> {
     let kind = envelope.meta["kind"].as_str().filter(|kind| ["tour","excursion"].contains(kind))
         .ok_or_else(|| Error::bad("Сначала загрузите карточку админки в сценарий"))?;
@@ -2514,7 +2818,7 @@ fn prepare_program_write(node: &Node, envelope: &mut Envelope) -> Result<Option<
     let (message, changes) = if node.config["operation"] == "delete" {
         (format!("Удалить карточку «{title}» ({kind}/{id}) из админки?"), None)
     } else {
-        let rendered = render(node.config["changes"].as_str().unwrap_or("{{ text }}"), &fields(envelope));
+        let rendered = render(node.config["changes"].as_str().unwrap_or("{{ text }}"), &Fields(envelope));
         let mut changes: serde_json::Map<String, Value> = serde_json::from_str(response_json(&rendered))
             .map_err(|_| Error::bad("Ожидался JSON-объект с правками админки"))?;
         if changes.len() == 1 && changes.contains_key("fields") {
@@ -2563,7 +2867,7 @@ fn template(config: &Value, envelope: &mut Envelope) -> Result<()> {
     let source = config["template"]
         .as_str()
         .ok_or_else(|| Error::bad("У шаблона нет содержимого"))?;
-    let rendered = render(source, &fields(envelope));
+    let rendered = render(source, &Fields(envelope));
     match target {
         "instruction" => envelope.prompt = rendered.clone(),
         "text" => envelope.text = rendered.clone(),
@@ -2607,16 +2911,15 @@ fn variable_values(config: &Value) -> Result<&serde_json::Map<String, Value>> {
 
 fn set_variables(config: &Value, envelope: &mut Envelope) -> Result<()> {
     let values = variable_values(config)?;
-    let input = fields(envelope);
-    for (name, value) in values {
-        envelope.vars.insert(
-            name.clone(),
-            take_chars(
-                &render(value.as_str().unwrap_or_default(), &input),
-                STORE_PREVIEW,
-            ),
-        );
-    }
+    // Все значения считаем по входному конверту: переменные одной ноды не видят друг друга.
+    let rendered: Vec<_> = values
+        .iter()
+        .map(|(name, value)| {
+            let text = render(value.as_str().unwrap_or_default(), &Fields(envelope));
+            (name.clone(), take_chars(&text, STORE_PREVIEW))
+        })
+        .collect();
+    envelope.vars.extend(rendered);
     push_log(
         envelope,
         format!(
@@ -2628,7 +2931,7 @@ fn set_variables(config: &Value, envelope: &mut Envelope) -> Result<()> {
 }
 
 fn agent_input(config: &Value, envelope: &Envelope) -> (String, String) {
-    let data = fields(envelope);
+    let data = Fields(envelope);
     let configured = |key: &str| {
         config[key]
             .as_str()
@@ -2655,7 +2958,7 @@ fn agent_task<'a>(config: &'a Value, next: Option<&Node>) -> &'a str {
                     && node.config["query"].as_str().is_some_and(|query| {
                         query.trim() == "{{ text }}" || query.trim() == "{{text}}"
                     })
-                    && matches!(node.config["source"].as_str(), Some("commons" | "pexels"))
+                    && node.config["source"].as_str().unwrap_or("commons") == "commons"
             }) =>
         {
             "photo_query"
@@ -2811,6 +3114,107 @@ fn condition_number(value: &str) -> Option<f64> {
     value.trim().replace(',', ".").parse::<f64>().ok().filter(|number| number.is_finite())
 }
 
+/// «Развилка»: первый подошедший вариант выбирает ветку, иначе — ветка «иначе».
+fn switch(node: &Node, envelope: &mut Envelope) -> &'static str {
+    let value = render(node.config["value"].as_str().unwrap_or_default(), &Fields(envelope));
+    let value = value.trim().to_lowercase();
+    let mode = node.config["mode"].as_str().unwrap_or("equals");
+    let matched = switch_cases(&node.config).iter().take(MAX_CASES).position(|case| {
+        let case = case.to_lowercase();
+        match mode {
+            "contains" => value.contains(&case),
+            "starts" => value.starts_with(&case),
+            _ => value == case,
+        }
+    });
+    let port = matched.map_or(DEFAULT_PORT, |index| CASE_PORTS[index]);
+    let shown = take_chars(&value, 80);
+    push_log(envelope, format!("развилка: «{shown}» → {}", port_label(node, port)));
+    port
+}
+
+fn transform_limit(config: &Value) -> Option<usize> {
+    config["limit"].as_u64().map(|limit| limit as usize)
+        .or_else(|| config["limit"].as_str().and_then(|limit| limit.trim().parse().ok()))
+}
+
+fn transform_regex(pattern: &str) -> Result<regex::Regex> {
+    regex::RegexBuilder::new(pattern)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|_| Error::bad("Регулярное выражение указано неверно"))
+}
+
+/// Обрезает по границе слова и ставит «…», если текст длиннее лимита.
+fn truncate_words(text: &str, limit: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(limit.saturating_sub(1)).collect();
+    let cut = match cut.rfind(char::is_whitespace) {
+        // Не теряем больше пятой части лимита ради целого слова.
+        Some(space) if cut[..space].chars().count() * 5 >= limit * 4 => &cut[..space],
+        _ => cut.as_str(),
+    };
+    format!("{}…", cut.trim_end_matches(|symbol: char| symbol.is_whitespace() || ",;:—-".contains(symbol)))
+}
+
+/// «Обработка текста»: детерминированные операции без агента.
+fn transform(config: &Value, envelope: &mut Envelope) -> Result<()> {
+    let operation = config["operation"].as_str().unwrap_or("strip_html");
+    let input = render(config["input"].as_str().unwrap_or("{{ text }}"), &Fields(envelope));
+    let result = match operation {
+        "strip_html" => materials::plain_text(&input),
+        "collapse" => input
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        "truncate" => truncate_words(&input, transform_limit(config).unwrap_or(160)),
+        "replace" => {
+            let find = config["find"].as_str().unwrap_or_default();
+            let replacement = render(config["replacement"].as_str().unwrap_or_default(), &Fields(envelope));
+            if config["regex"] == "regex" {
+                transform_regex(find)?.replace_all(&input, replacement.as_str()).into_owned()
+            } else {
+                input.replace(find, &replacement)
+            }
+        }
+        "json_field" => {
+            let path = config["path"].as_str().unwrap_or_default().trim();
+            let parsed: Value = serde_json::from_str(response_json(&input))
+                .map_err(|_| Error::bad("На входе «Обработки текста» не JSON"))?;
+            match walk(&parsed, path) {
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Null) | None => {
+                    push_log(envelope, format!("в JSON нет поля «{path}» — пустое значение"));
+                    String::new()
+                }
+                Some(other) => other.to_string(),
+            }
+        }
+        "count" => if config["unit"] == "words" {
+            input.split_whitespace().count()
+        } else {
+            input.chars().count()
+        }
+        .to_string(),
+        _ => return Err(Error::bad("Выберите, что сделать с текстом")),
+    };
+    let length = result.chars().count();
+    if config["target"] == "var" {
+        let name = config["variable"].as_str().unwrap_or("result").to_owned();
+        push_log(envelope, format!("обработка текста → vars.{name}: {length} знаков"));
+        envelope.vars.insert(name, take_chars(&result, STORE_PREVIEW));
+    } else {
+        push_log(envelope, format!("обработка текста: {length} знаков"));
+        envelope.text = take_chars(&result, TEXT_LIMIT);
+    }
+    Ok(())
+}
+
 fn condition(config: &Value, envelope: &mut Envelope) -> Result<&'static str> {
     let (field, kind) = condition_field(config)?;
     let op = config["op"].as_str().unwrap_or("gt");
@@ -2819,7 +3223,7 @@ fn condition(config: &Value, envelope: &mut Envelope) -> Result<&'static str> {
     }
     let expected = config["value"].as_str().unwrap_or_default();
     let expected = if expected.contains("{{") {
-        render(expected, &fields(envelope))
+        render(expected, &Fields(envelope))
     } else {
         expected.to_owned()
     };
@@ -2953,17 +3357,14 @@ fn condition_values<'a>(value: &'a Value, path: &[&str], id: Option<u64>, out: &
 async fn photo(ctx: &Ctx, config: &Value, envelope: &mut Envelope) -> Result<()> {
     let limit = (config["limit"].as_u64().unwrap_or(6) as usize).clamp(1, MAX_PHOTOS);
     match config["source"].as_str().unwrap_or("commons") {
-        source @ ("commons" | "pexels") => {
-            let query = render(
-                config["query"].as_str().unwrap_or_default(),
-                &fields(envelope),
-            );
+        "commons" => {
+            let query = render(config["query"].as_str().unwrap_or_default(), &Fields(envelope));
             let query = query.trim();
             if query.is_empty() {
                 return Err(Error::bad("У ноды фото пустой запрос"));
             }
             let platform = config["platform"].as_str().unwrap_or("site");
-            let found = crate::photos::search(query, platform, source).await?;
+            let found = crate::photos::search(query, platform, "commons").await?;
             let mut photos = Vec::new();
             for item in found.into_iter().take(limit) {
                 photos.push(serde_json::to_value(item).map_err(Error::internal)?);
@@ -2972,21 +3373,8 @@ async fn photo(ctx: &Ctx, config: &Value, envelope: &mut Envelope) -> Result<()>
             envelope.photos = photos;
             push_log(envelope, format!("фото: «{query}» — {count} шт."));
         }
-        "unsplash" => {
-            envelope.photos = config["photos"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .take(limit)
-                .cloned()
-                .collect();
-            push_log(
-                envelope,
-                format!(
-                    "фото: выбранные кадры Unsplash — {} шт.",
-                    envelope.photos.len()
-                ),
-            );
+        source if RETIRED_PHOTO_SOURCES.contains(&source) => {
+            return Err(Error::bad("Pexels и Unsplash больше не используются. Выберите в ноде «Фото» Wikimedia Commons."));
         }
         "local" => {
             let photos = local_photos(&ctx.data, limit);
@@ -3042,10 +3430,9 @@ fn export(
     dry: bool,
 ) -> Result<()> {
     let format = config["format"].as_str().unwrap_or("md");
-    let fields = fields(envelope);
     const TITLE_FALLBACK: &str = "Материал";
     let title = {
-        let rendered = render(config["filename"].as_str().unwrap_or_default(), &fields);
+        let rendered = render(config["filename"].as_str().unwrap_or_default(), &Fields(envelope));
         let name = if rendered.trim().is_empty() {
             envelope.meta["name"].as_str().unwrap_or(TITLE_FALLBACK)
         } else {
@@ -3055,7 +3442,7 @@ fn export(
     };
     let mut filename = safe_filename(&title, format);
     if format == "csv" {
-        return export_program_csv(&ctx.data, run_id, &filename, &config["csvColumns"], &fields, envelope, dry);
+        return export_program_csv(&ctx.data, run_id, &filename, &config["csvColumns"], envelope, dry);
     }
     let body = match format {
         "md" => format!("# {title}\n\n{}\n", envelope.text),
@@ -3108,7 +3495,7 @@ fn export(
     Ok(())
 }
 
-fn export_program_csv(data: &Path, run_id: &str, filename: &str, columns: &Value, fields: &Value, envelope: &mut Envelope, dry: bool) -> Result<()> {
+fn export_program_csv(data: &Path, run_id: &str, filename: &str, columns: &Value, envelope: &mut Envelope, dry: bool) -> Result<()> {
     let id = envelope.meta["programId"].as_u64()
         .ok_or_else(|| Error::bad("Перед CSV загрузите карточку программы"))?;
     if dry {
@@ -3134,7 +3521,7 @@ fn export_program_csv(data: &Path, run_id: &str, filename: &str, columns: &Value
         header.push(',');
         header.push_str(&csv_cell(name));
         row.push(',');
-        row.push_str(&csv_cell(&render(value.as_str().unwrap_or_default(), fields)));
+        row.push_str(&csv_cell(&render(value.as_str().unwrap_or_default(), &Fields(envelope))));
     }
     header.push_str("\r\n");
     row.push_str("\r\n");
@@ -3254,10 +3641,7 @@ fn pause(
     envelope: &Envelope,
     next: Option<&str>,
 ) -> Result<()> {
-    let rendered = render(
-        node.config["message"].as_str().unwrap_or_default(),
-        &fields(envelope),
-    );
+    let rendered = render(node.config["message"].as_str().unwrap_or_default(), &Fields(envelope));
     let message = if rendered.trim().is_empty() {
         format!("Продолжить прогон после шага «{}»?", node_name(node))
     } else {
@@ -3298,6 +3682,27 @@ fn step_start(ctx: &Ctx, run_id: &str, node: &Node, seq: usize, envelope: &Envel
     Ok(())
 }
 
+/// Сжимает входы шагов прошлой программы перебора до короткого вида: метаданные,
+/// текст и журнал. Полный снимок нужен только последней программе — его берёт
+/// «Повтор с шага», а история каталога из тысяч карточек не раздувает базу.
+fn compact_step_inputs(ctx: &Ctx, run_id: &str, from: usize, until: usize) {
+    compact_inputs(&ctx.store, run_id, from, until);
+}
+
+fn compact_inputs(store: &Store, run_id: &str, from: usize, until: usize) {
+    if let Ok(connection) = store.connection() {
+        let _ = connection.execute(
+            "UPDATE run_steps SET input=json_object(
+                 'meta', input -> '$.meta', 'text', input ->> '$.text', 'log', input -> '$.log',
+                 'reloadProgramDetails', input -> '$.reloadProgramDetails',
+                 'shortened', json('true'), 'cut', json('true'))
+             WHERE run_id=?1 AND seq>=?2 AND seq<?3 AND json_valid(input)
+               AND input ->> '$.cut' IS NOT 1",
+            rusqlite::params![run_id, from as i64, until as i64],
+        );
+    }
+}
+
 fn step_finish(
     ctx: &Ctx,
     run_id: &str,
@@ -3335,7 +3740,7 @@ fn step_output(node: &Node, envelope: &Envelope, port: Option<&'static str>) -> 
         "program_data" => output["dataPreview"] = shorten(&envelope.program_details, 300),
         "photo" => output["dataPreview"] = shorten(&json!(envelope.photos), 300),
         "template" => output["dataPreview"] = json!({"text":take_chars(&envelope.text, STEP_PREVIEW),"prompt":take_chars(&envelope.prompt, STEP_PREVIEW),"html":take_chars(&envelope.html, STEP_PREVIEW)}),
-        "variables" => output["dataPreview"] = shorten(&json!(envelope.vars), STEP_PREVIEW),
+        "variables" | "transform" => output["dataPreview"] = json!({"text":take_chars(&envelope.text, STEP_PREVIEW),"vars":shorten(&json!(envelope.vars), STEP_PREVIEW)}),
         _ => {}
     }
     output
@@ -3376,27 +3781,142 @@ fn node_output(envelope: &Envelope) -> Map<String, Value> {
     ])
 }
 
-fn fields(envelope: &Envelope) -> Value {
-    fields_with_outputs(envelope, &envelope.outputs.expand(Value::clone))
+/// Поля конверта, видимые шаблонам. Сериализуется по ссылкам, без копии конверта.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvelopeFields<'a, O: Serialize> {
+    meta: &'a Value,
+    text: &'a str,
+    html: &'a str,
+    prompt: &'a str,
+    vars: &'a HashMap<String, String>,
+    outputs: O,
+    program: &'a Value,
+    program_details: &'a Value,
+    condition: &'a Value,
+    photos: &'a [Value],
+    files: &'a [Value],
+}
+
+fn envelope_fields<O: Serialize>(envelope: &Envelope, outputs: O) -> EnvelopeFields<'_, O> {
+    EnvelopeFields {
+        meta: &envelope.meta,
+        text: &envelope.text,
+        html: &envelope.html,
+        prompt: &envelope.prompt,
+        vars: &envelope.vars,
+        outputs,
+        program: &envelope.program,
+        program_details: &envelope.program_details,
+        condition: &envelope.condition_result,
+        photos: &envelope.photos,
+        files: &envelope.files,
+    }
 }
 
 fn fields_with_outputs(envelope: &Envelope, outputs: &impl Serialize) -> Value {
-    json!({
-        "meta": envelope.meta,
-        "text": envelope.text,
-        "html": envelope.html,
-        "prompt": envelope.prompt,
-        "vars": envelope.vars,
-        "outputs": outputs,
-        "program": envelope.program,
-        "programDetails": envelope.program_details,
-        "condition": envelope.condition_result,
-        "photos": envelope.photos,
-        "files": envelope.files
-    })
+    serde_json::to_value(envelope_fields(envelope, outputs)).unwrap_or(Value::Null)
 }
 
-fn render(source: &str, fields: &Value) -> String {
+/// Длина JSON полей конверта. Выходы нод берутся из кеша длин, остальное
+/// считается на лету (там нет мегабайтного каталога внутри перебора).
+fn envelope_json_len(envelope: &Envelope) -> usize {
+    // Вместо выходов пишем 0 (один байт) и прибавляем их длину из кеша.
+    json_len(&envelope_fields(envelope, 0)) - 1 + envelope.outputs.json_len()
+}
+
+/// Превышает ли JSON значения лимит. Байты считаются по ходу записи, строка не собирается,
+/// а запись обрывается, как только лимит пройден.
+fn json_exceeds(value: &impl Serialize, limit: usize) -> bool {
+    struct Counter {
+        size: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.size += bytes.len();
+            if self.size > self.limit {
+                return Err(std::io::Error::other("limit"));
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(&mut Counter { size: 0, limit }, value).is_err()
+}
+
+/// Чтение полей конверта для `{{ … }}` по ссылке: шаблон берёт одно поле,
+/// поэтому весь конверт с карточкой и выходами нод не копируется.
+struct Fields<'a>(&'a Envelope);
+
+enum Found<'a> {
+    Text(&'a str),
+    Json(&'a Value),
+    Owned(Value),
+}
+
+impl<'a> Fields<'a> {
+    fn get(&self, path: &str) -> Option<Found<'a>> {
+        let envelope = self.0;
+        let mut parts = path.split('.').filter(|part| !part.is_empty());
+        let Some(head) = parts.next() else {
+            // Пустой путь выводит конверт целиком.
+            let outputs = envelope.outputs.expand(Value::clone);
+            return Some(Found::Owned(fields_with_outputs(envelope, &outputs)));
+        };
+        // Строковое поле: дальше по пути идти некуда.
+        let text = |text: &'a str, mut rest: std::iter::Filter<_, _>| {
+            std::iter::Iterator::next(&mut rest).is_none().then_some(Found::Text(text))
+        };
+        let root: &'a Value = match head {
+            "text" => return text(&envelope.text, parts),
+            "html" => return text(&envelope.html, parts),
+            "prompt" => return text(&envelope.prompt, parts),
+            "vars" => {
+                return match parts.next() {
+                    None => Some(Found::Owned(json!(envelope.vars))),
+                    Some(name) => text(envelope.vars.get(name)?, parts),
+                };
+            }
+            "photos" | "files" => {
+                let items = if head == "photos" { &envelope.photos } else { &envelope.files };
+                match parts.next() {
+                    None => return Some(Found::Owned(Value::Array(items.clone()))),
+                    Some(index) => items.get(index.parse::<usize>().ok()?)?,
+                }
+            }
+            "outputs" => {
+                let outputs = &envelope.outputs;
+                let Some(node) = parts.next() else {
+                    return Some(Found::Owned(outputs.expand(Value::clone)));
+                };
+                let fields = outputs.nodes.get(node)?;
+                let Some(key) = parts.next() else {
+                    return Some(Found::Owned(Value::Object(
+                        fields
+                            .iter()
+                            .filter_map(|(key, index)| {
+                                let value = outputs.values.get(*index)?.as_ref()?;
+                                Some((key.clone(), (*value.value).clone()))
+                            })
+                            .collect(),
+                    )));
+                };
+                &outputs.values.get(*fields.get(key)?)?.as_ref()?.value
+            }
+            "meta" => &envelope.meta,
+            "program" => &envelope.program,
+            "programDetails" => &envelope.program_details,
+            "condition" => &envelope.condition_result,
+            _ => return None,
+        };
+        walk_parts(root, parts).map(Found::Json)
+    }
+}
+
+fn render(source: &str, fields: &Fields) -> String {
     let mut output = String::with_capacity(source.len());
     let mut rest = source;
     while let Some(start) = rest.find("{{") {
@@ -3407,12 +3927,11 @@ fn render(source: &str, fields: &Value) -> String {
             return output;
         };
         let path = after[..end].trim();
-        if let Some(value) = walk(fields, path) {
-            match value {
-                Value::Null => {}
-                Value::String(text) => output.push_str(text),
-                other => output.push_str(&other.to_string()),
-            }
+        match fields.get(path) {
+            Some(Found::Text(text)) => output.push_str(text),
+            Some(Found::Json(value)) => push_value(&mut output, value),
+            Some(Found::Owned(value)) => push_value(&mut output, &value),
+            None => {}
         }
         rest = &after[end + 2..];
     }
@@ -3420,9 +3939,21 @@ fn render(source: &str, fields: &Value) -> String {
     output
 }
 
+fn push_value(output: &mut String, value: &Value) {
+    match value {
+        Value::Null => {}
+        Value::String(text) => output.push_str(text),
+        other => output.push_str(&other.to_string()),
+    }
+}
+
 fn walk<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
+    walk_parts(root, path.split('.').filter(|part| !part.is_empty()))
+}
+
+fn walk_parts<'a, 'p>(root: &'a Value, parts: impl Iterator<Item = &'p str>) -> Option<&'a Value> {
     let mut current = root;
-    for part in path.split('.').filter(|part| !part.is_empty()) {
+    for part in parts {
         current = match current {
             Value::Object(map) => map.get(part)?,
             Value::Array(items) => items.get(part.parse::<usize>().ok()?)?,
@@ -3460,11 +3991,11 @@ fn collect_text(value: &Value, label: &str, output: &mut String) {
 fn push_log(envelope: &mut Envelope, line: String) {
     envelope.step_logs.push(line.clone());
     envelope.log.push(line);
-    while envelope.log.len() > LOG_LIMIT {
-        envelope.log.remove(0);
+    if envelope.log.len() > LOG_LIMIT {
+        let extra = envelope.log.len() - LOG_LIMIT;
+        envelope.log.drain(..extra);
     }
-    let compact = fields_with_outputs(envelope, &envelope.outputs);
-    if serde_json::to_string(&compact).map_or(0, |value| value.len()) > ENVELOPE_LIMIT {
+    if envelope_json_len(envelope) > ENVELOPE_LIMIT {
         envelope.text = take_chars(&envelope.text, TEXT_LIMIT / 2);
         envelope
             .log
@@ -3491,6 +4022,78 @@ mod tests {
         json!({"id": id, "type": kind, "title": id, "config": config})
     }
 
+    fn planned(nodes: Value, edges: Value) -> Result<Plan> {
+        plan(&serde_json::from_value::<Graph>(graph(nodes, edges)).unwrap())
+    }
+
+    #[test]
+    fn switch_ports_follow_cases_and_stop_has_no_exits() {
+        let text = node("src", "source", json!({"from":"text","text":"x"}));
+        let fork = node("fork", "switch", json!({"value":"{{ meta.kind }}","cases":["excursion","tour"]}));
+        let stop = node("end", "stop", json!({"action":"skip"}));
+        let file = node("file", "export", json!({"format":"md","filename":"x"}));
+        let ok = planned(json!([text, fork, file, stop]), json!([
+            {"from":"src","to":"fork"}, {"from":"fork","to":"end","port":"default"}, {"from":"fork","to":"file","port":"case2"}]));
+        // Ветки идут в порядке выходов: case2 раньше «иначе».
+        assert_eq!(ok.unwrap().order.iter().map(|node| node.id.as_str()).collect::<Vec<_>>(), ["src", "fork", "file", "end"]);
+        let cases = |edges: Value| planned(json!([text, fork, file, stop]), edges).err().map(|error| error.1);
+        assert!(cases(json!([{"from":"src","to":"fork"}, {"from":"fork","to":"file","port":"case3"}, {"from":"fork","to":"end","port":"default"}])).is_some(), "ветки case3 нет");
+        assert!(cases(json!([{"from":"src","to":"fork"}, {"from":"fork","to":"file"}, {"from":"fork","to":"end","port":"default"}])).is_some(), "связь без ветки");
+        assert!(cases(json!([{"from":"src","to":"fork"}, {"from":"fork","to":"end","port":"default"}, {"from":"end","to":"file"}]))
+            .is_some_and(|error| error.contains("не продолжается")));
+        let empty = node("fork", "switch", json!({"value":"x","cases":[]}));
+        assert!(planned(json!([text, empty]), json!([{"from":"src","to":"fork"}])).is_err());
+        let twins = node("fork", "switch", json!({"value":"x","cases":["Тур","тур"]}));
+        assert!(planned(json!([text, twins, stop]), json!([{"from":"src","to":"fork"}, {"from":"fork","to":"end","port":"case1"}])).is_err());
+    }
+
+    #[test]
+    fn switch_picks_first_matching_case_or_default() {
+        let fork: Node = serde_json::from_value(node("fork", "switch", json!({"value":"{{ meta.name }}","mode":"contains","cases":["дворец","Дом учёных","дом"]}))).unwrap();
+        let mut envelope = Envelope { meta: json!({"name":"Экскурсия в Дом учёных"}), ..Envelope::default() };
+        assert_eq!(switch(&fork, &mut envelope), "case2");
+        assert!(envelope.log.last().unwrap().contains("Дом учёных"));
+        envelope.meta["name"] = json!("Крыши Петербурга");
+        assert_eq!(switch(&fork, &mut envelope), DEFAULT_PORT);
+        assert!(envelope.log.last().unwrap().ends_with("иначе"));
+        let exact: Node = serde_json::from_value(node("fork", "switch", json!({"value":" TOUR ","cases":["excursion","tour"]}))).unwrap();
+        assert_eq!(switch(&exact, &mut envelope), "case2");
+    }
+
+    #[test]
+    fn transform_operations_work_without_an_agent() {
+        let run = |config: Value, text: &str| {
+            let mut envelope = Envelope { text: text.into(), ..Envelope::default() };
+            validate_node(&serde_json::from_value(node("t", "transform", config.clone())).unwrap()).unwrap();
+            transform(&config, &mut envelope).unwrap();
+            envelope
+        };
+        assert_eq!(run(json!({"operation":"strip_html"}), "<p>Дом <b>учёных</b></p>").text.trim(), "Дом учёных");
+        assert_eq!(run(json!({"operation":"collapse"}), "  Дом   учёных \n\n\n  залы ").text, "Дом учёных\nзалы");
+        assert_eq!(run(json!({"operation":"replace","find":"СПб","replacement":"Петербург"}), "Экскурсии по СПб и СПб").text, "Экскурсии по Петербург и Петербург");
+        assert_eq!(run(json!({"operation":"replace","find":"\\d+ ₽","regex":"regex","replacement":"по запросу"}), "Цена 2500 ₽").text, "Цена по запросу");
+        assert_eq!(run(json!({"operation":"json_field","path":"seo.title"}), "```json\n{\"seo\":{\"title\":\"Дом учёных\"}}\n```").text, "Дом учёных");
+        let missing = run(json!({"operation":"json_field","path":"seo.h1"}), "{\"seo\":{}}");
+        assert_eq!(missing.text, "");
+        assert!(missing.log.iter().any(|line| line.contains("seo.h1")));
+        let counted = run(json!({"operation":"count","unit":"words","target":"var","variable":"words"}), "Дом учёных на набережной");
+        assert_eq!(counted.vars["words"], "4");
+        assert_eq!(counted.text, "Дом учёных на набережной", "переменная не трогает текст");
+        assert!(validate_node(&serde_json::from_value(node("t", "transform", json!({"operation":"replace","find":"(","regex":"regex"}))).unwrap()).is_err());
+        assert!(validate_node(&serde_json::from_value(node("t", "transform", json!({"operation":"count","target":"var","variable":"1bad"}))).unwrap()).is_err());
+    }
+
+    #[test]
+    fn truncates_on_word_boundary_with_ellipsis() {
+        let text = "Экскурсия по парадным залам Дома учёных на Дворцовой набережной";
+        let short = truncate_words(text, 30);
+        assert!(short.chars().count() <= 30, "{short}");
+        assert!(short.ends_with('…') && !short.ends_with(" …"));
+        assert_eq!(short, "Экскурсия по парадным залам…");
+        assert_eq!(truncate_words("Коротко", 30), "Коротко");
+        assert_eq!(truncate_words("Оченьдлинноесловобезпробелов", 10).chars().count(), 10);
+    }
+
     #[test]
     fn csv_joins_programs_from_different_branches_with_photo_ids() {
         let data = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -3499,12 +4102,16 @@ mod tests {
             program: json!({"name":"Первый"}),
             ..Default::default()
         };
-        let first = json!({"Фото":"{{ source.ids }}"});
-        let second = json!({"Фото":"{{ public.ids }}"});
-        export_program_csv(&data, "run", "photos.csv", &first, &json!({"source":{"ids":[11]}}), &mut envelope, false).unwrap();
+        envelope.condition_result = json!({"ids":[11]});
+        envelope.outputs.insert("source", node_output(&envelope));
+        envelope.condition_result = json!({"ids":[22,23]});
+        envelope.outputs.insert("public", node_output(&envelope));
+        let first = json!({"Фото":"{{ outputs.source.condition.ids }}"});
+        let second = json!({"Фото":"{{ outputs.public.condition.ids }}"});
+        export_program_csv(&data, "run", "photos.csv", &first, &mut envelope, false).unwrap();
         envelope.meta["programId"] = json!(2);
         envelope.program["name"] = json!("Второй");
-        export_program_csv(&data, "run", "photos.csv", &second, &json!({"public":{"ids":[22,23]}}), &mut envelope, false).unwrap();
+        export_program_csv(&data, "run", "photos.csv", &second, &mut envelope, false).unwrap();
         let csv = std::fs::read_to_string(data.join("exports/run/photos.csv")).unwrap();
         std::fs::remove_dir_all(&data).unwrap();
         assert_eq!(envelope.files.len(), 1);
@@ -3571,7 +4178,7 @@ mod tests {
         ] {
             assert_eq!(condition(&config, &mut envelope).unwrap(), "true");
         }
-        assert_eq!(render("{{ condition.ids }}", &fields(&envelope)), "[22]");
+        assert_eq!(render("{{ condition.ids }}", &Fields(&envelope)), "[22]");
     }
 
     #[test]
@@ -3607,7 +4214,7 @@ mod tests {
         envelope.outputs.insert("agent-1", node_output(&envelope));
         envelope.text = "Другой текст".into();
         let restored = envelope_from(Some(&stored_envelope(&envelope).to_string()));
-        assert_eq!(render("{{ outputs.agent-1.text }} / {{ text }}", &fields(&restored)),
+        assert_eq!(render("{{ outputs.agent-1.text }} / {{ text }}", &Fields(&restored)),
             "Первый текст / Другой текст");
     }
 
@@ -3675,7 +4282,12 @@ mod tests {
 
     #[test]
     fn renders_placeholders_from_envelope() {
-        let fields = json!({"meta": {"name": "Дом учёных"}, "text": "Текст"});
+        let envelope = Envelope {
+            meta: json!({"name": "Дом учёных"}),
+            text: "Текст".into(),
+            ..Envelope::default()
+        };
+        let fields = Fields(&envelope);
         assert_eq!(
             render("Перепиши «{{ meta.name }}»: {{text}}", &fields),
             "Перепиши «Дом учёных»: Текст"
@@ -3692,7 +4304,7 @@ mod tests {
         let photo: Node = serde_json::from_value(node(
             "photos",
             "photo",
-            json!({"source":"pexels","query":"{{ text }}"}),
+            json!({"source":"commons","query":"{{ text }}"}),
         ))
         .unwrap();
         assert_eq!(
@@ -3783,5 +4395,244 @@ mod tests {
     fn rejects_unknown_node_type() {
         let value = graph(json!([node("a", "http", json!({}))]), json!([]));
         assert!(serde_json::from_value::<Graph>(value).is_ok_and(|graph| plan(&graph).is_err()));
+    }
+
+    /// Прежняя подстановка: весь конверт копировался в JSON и путь искался по нему.
+    fn render_copied(source: &str, envelope: &Envelope) -> String {
+        let fields = fields_with_outputs(envelope, &envelope.outputs.expand(Value::clone));
+        let mut output = String::new();
+        let mut rest = source;
+        while let Some(start) = rest.find("{{") {
+            output.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else {
+                output.push_str(&rest[start..]);
+                return output;
+            };
+            if let Some(value) = walk(&fields, after[..end].trim()) {
+                push_value(&mut output, value);
+            }
+            rest = &after[end + 2..];
+        }
+        output.push_str(rest);
+        output
+    }
+
+    #[test]
+    fn borrowed_fields_render_like_a_full_copy() {
+        let mut envelope = Envelope {
+            meta: json!({"name":"Дом учёных","programId":2748,"kind":"excursion","siteUrl":"https://excurspb.ru/x"}),
+            text: "Текст".into(),
+            html: "<p>HTML</p>".into(),
+            prompt: "Задание".into(),
+            vars: HashMap::from([("summary".into(), "Итог".into())]),
+            program: json!({"name":"Дом учёных","seo":{"h1":"H1"},"photosId":[{"id":1},{"id":2}],"priceFrom":2500,"empty":null}),
+            program_details: json!({"routes":[{"id":5,"duration":"1 ч"}]}),
+            condition_result: json!({"ids":[22],"result":true}),
+            photos: vec![json!({"id":"a","url":"/media/a.jpg"})],
+            files: vec![json!({"name":"x.md"})],
+            ..Envelope::default()
+        };
+        envelope.outputs.insert("agent-1", node_output(&envelope));
+        envelope.text = "Второй текст".into();
+        envelope.outputs.insert("card", node_output(&envelope));
+        let paths = [
+            "", "text", "text.length", "html", "prompt", "vars", "vars.summary", "vars.missing", "vars.summary.x",
+            "meta", "meta.name", "meta.programId", "meta.siteUrl", "program", "program.seo.h1", "program.photosId.1.id",
+            "program.photosId.9", "program.empty", "program.priceFrom", "programDetails.routes.0.duration", "condition",
+            "condition.ids", "condition.ids.0", "photos", "photos.0.url", "photos.x", "files", "files.0.name",
+            "outputs", "outputs.agent-1", "outputs.agent-1.text", "outputs.card.meta.name", "outputs.card.vars.summary",
+            "outputs.missing.text", "outputs.card.nothing", "missing", "..meta..name..",
+        ];
+        for path in paths {
+            let template = format!("[{{{{ {path} }}}}]");
+            assert_eq!(render(&template, &Fields(&envelope)), render_copied(&template, &envelope), "{path}");
+        }
+    }
+
+    #[test]
+    fn compacts_only_inputs_of_previous_programs() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let connection = store.connection().unwrap();
+        connection.execute_batch("INSERT INTO scenarios (id,name,graph,updated) VALUES ('s','s','{}','now');
+            INSERT INTO runs (id,scenario_id,scenario_revision,trigger,status,started) VALUES ('r','s',1,'manual','running','now');").unwrap();
+        let mut envelope = Envelope { meta: json!({"name":"Дом учёных"}), text: "Текст".into(), ..Envelope::default() };
+        envelope.vars.insert("price".into(), "2500".into());
+        envelope.outputs.insert("agent", node_output(&envelope));
+        for seq in 1..=4 {
+            connection.execute("INSERT INTO run_steps (run_id,node_id,seq,status,input,started) VALUES ('r',?1,?2,'done',?3,'now')",
+                rusqlite::params![format!("n{seq}"), seq, step_input(&envelope)]).unwrap();
+        }
+        drop(connection);
+        compact_inputs(&store, "r", 1, 3);
+        let connection = store.connection().unwrap();
+        let input = |seq: i64| -> Value {
+            serde_json::from_str(&connection.query_row("SELECT input FROM run_steps WHERE seq=?1", [seq], |row| row.get::<_, String>(0)).unwrap()).unwrap()
+        };
+        for seq in [1, 2] {
+            let compact = input(seq);
+            assert_eq!(compact["cut"], true);
+            assert_eq!(compact["meta"]["name"], "Дом учёных");
+            assert_eq!(compact["text"], "Текст");
+            assert!(compact.get("vars").is_none());
+        }
+        for seq in [3, 4] {
+            let full = input(seq);
+            assert!(full.get("cut").is_none());
+            let restored = envelope_from(Some(&full.to_string()));
+            assert_eq!(restored.vars["price"], "2500", "повтор с шага получает переменные");
+        }
+    }
+
+    #[test]
+    fn cached_json_lengths_are_exact() {
+        let mut envelope = Envelope { text: "Дом учёных \"парадные\" залы\n".repeat(50), ..Envelope::default() };
+        envelope.outputs.insert("a", node_output(&envelope));
+        envelope.vars.insert("price".into(), "2 500 ₽".into());
+        envelope.text = "другое".into();
+        envelope.outputs.insert("b", node_output(&envelope));
+        envelope.outputs.insert("a", node_output(&envelope));
+        envelope.outputs.insert("c", Map::from_iter([("empty".into(), Value::Null)]));
+        assert_eq!(envelope.outputs.json_len(), serde_json::to_vec(&envelope.outputs).unwrap().len());
+        let restored: Envelope = serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+        assert_eq!(restored.outputs.json_len(), serde_json::to_vec(&restored.outputs).unwrap().len());
+        assert_eq!(envelope_json_len(&envelope), serde_json::to_vec(&envelope_fields(&envelope, &envelope.outputs)).unwrap().len());
+    }
+
+    #[test]
+    fn size_limit_matches_full_serialization() {
+        let envelope = Envelope { text: "х".repeat(1000), ..Envelope::default() };
+        let size = serde_json::to_vec(&fields_with_outputs(&envelope, &envelope.outputs)).unwrap().len();
+        let view = envelope_fields(&envelope, &envelope.outputs);
+        assert!(!json_exceeds(&view, size));
+        assert!(json_exceeds(&view, size - 1));
+    }
+
+    #[test]
+    fn retired_photo_banks_are_rejected_with_a_clear_message() {
+        for source in ["pexels", "unsplash"] {
+            let photo: Node = serde_json::from_value(node("photos", "photo", json!({"source":source,"query":"Нева"}))).unwrap();
+            let error = validate_node(&photo).err().expect(source);
+            assert!(error.1.contains("Wikimedia Commons"), "{}", error.1);
+        }
+        let commons: Node = serde_json::from_value(node("photos", "photo", json!({"source":"commons","query":"Нева"}))).unwrap();
+        assert!(validate_node(&commons).is_ok());
+        let sources = Scenarios::registry().as_array().unwrap().iter()
+            .find(|spec| spec["type"] == "photo").unwrap()["config"][0]["options"].to_string();
+        assert!(!sources.contains("pexels") && !sources.contains("unsplash"));
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    //! Замер одного прохода перебора на реалистичном конверте:
+    //! `cargo test --release bench_ -- --ignored --nocapture`.
+    use super::*;
+    use std::time::Instant;
+
+    pub(super) fn catalog_envelope(programs: usize) -> Envelope {
+        let rows: Vec<_> = (0..programs)
+            .map(|id| json!({"name": format!("Экскурсия номер {id} по дворцам и паркам Петербурга"), "id": id, "kind": "excursion"}))
+            .collect();
+        let mut envelope = Envelope {
+            text: serde_json::to_string(&rows).unwrap(),
+            meta: json!({"kind": "cms"}),
+            ..Envelope::default()
+        };
+        envelope.outputs.insert("source", node_output(&envelope));
+        envelope
+    }
+
+    pub(super) fn card(id: u64) -> Value {
+        let paragraph = "Парадные залы, лестницы и интерьеры особняка на Дворцовой набережной. ".repeat(40);
+        json!({"entity": {
+            "id": id, "name": format!("Дом учёных {id}"), "shortDescription": paragraph.clone(),
+            "description": format!("<p>{paragraph}</p><p>{paragraph}</p>"), "priceFrom": 2500,
+            "seo": {"title": "Дом учёных", "h1": "Экскурсия", "description": paragraph.clone()},
+            "programByDays": [paragraph.clone(), paragraph.clone()],
+            "tagsId": (0..30).collect::<Vec<_>>(), "photosId": (0..12).map(|id| json!({"id": id})).collect::<Vec<_>>()
+        }, "siteUrl": "https://excurspb.ru/excursion/x"})
+    }
+
+    pub(super) fn batch_of(envelope: &Envelope, programs: usize) -> Box<ProgramBatch> {
+        let pending = (0..programs as u64).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
+        Box::new(ProgramBatch { node: "each".into(), pending, seed: batch_seed(envelope) })
+    }
+
+    /// Один шаг глазами движка: запись входа в историю, работа ноды, выход.
+    fn step(envelope: &mut Envelope, id: &str, work: impl FnOnce(&mut Envelope)) -> usize {
+        let input = step_input(envelope);
+        work(envelope);
+        envelope.outputs.insert(id, node_output(envelope));
+        assert!(envelope.outputs.json_len() <= ENVELOPE_LIMIT);
+        input.len() + step_output(&serde_json::from_value::<Node>(json!({"id":id,"type":"template","config":{}})).unwrap(), envelope, None).to_string().len()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_catalog_iteration() {
+        let catalog = catalog_envelope(4400);
+        let mut envelope = catalog.clone();
+        let mut batch = batch_of(&catalog, 400);
+        let started = Instant::now();
+        let mut bytes = 0;
+        for _ in 0..400 {
+            let target = batch.pending.pop_front().unwrap();
+            let log = std::mem::take(&mut envelope.log);
+            envelope = batch.seed.clone();
+            envelope.log = log;
+            set_program(&target, &mut envelope, card(target.id));
+            envelope.batch = Some(batch);
+            bytes += step(&mut envelope, "each", |_| {});
+            bytes += step(&mut envelope, "tpl", |envelope| {
+                envelope.prompt = render("Перепиши «{{ meta.name }}»: {{ text }} SEO: {{ program.seo.h1 }}", &Fields(envelope));
+            });
+            bytes += step(&mut envelope, "vars", |envelope| {
+                let value = render("{{ program.priceFrom }}", &Fields(envelope));
+                envelope.vars.insert("price".into(), value);
+            });
+            bytes += step(&mut envelope, "agent", |envelope| {
+                envelope.text = format!("{}\n\nНовая версия текста", envelope.text);
+                push_log(envelope, "агент: готово".into());
+            });
+            bytes += step(&mut envelope, "csv", |envelope| {
+                let _ = render("{{ meta.name }};{{ vars.price }};{{ outputs.agent.text }}", &Fields(envelope));
+            });
+            batch = envelope.batch.take().unwrap();
+        }
+        let elapsed = started.elapsed();
+        println!("BENCH 400 программ × 5 шагов: {:?} ({:?} на программу), записано в историю {} КБ",
+            elapsed, elapsed / 400, bytes / 1024);
+    }
+}
+#[cfg(test)]
+mod bench_parts {
+    use super::*;
+    use std::time::Instant;
+    fn time(label: &str, runs: u32, mut work: impl FnMut()) {
+        let started = Instant::now();
+        for _ in 0..runs { work(); }
+        println!("PART {label}: {:?}", started.elapsed() / runs);
+    }
+    #[test]
+    #[ignore]
+    fn bench_parts_of_a_step() {
+        let catalog = super::bench::catalog_envelope(4400);
+        let mut batch = super::bench::batch_of(&catalog, 10);
+        let target = batch.pending.pop_front().unwrap();
+        let card = super::bench::card(target.id);
+        let mut envelope = batch.seed.clone();
+        set_program(&target, &mut envelope, card.clone());
+        envelope.batch = Some(batch);
+        for id in ["each", "tpl", "vars", "agent"] { envelope.outputs.insert(id, node_output(&envelope)); }
+        time("seed clone", 200, || { let _ = envelope.batch.as_ref().unwrap().seed.clone(); });
+        time("set_program", 200, || { let mut e = Envelope::default(); set_program(&target, &mut e, card.clone()); });
+        time("step_input", 200, || { let _ = step_input(&envelope); });
+        time("node_output", 200, || { let _ = node_output(&envelope); });
+        time("outputs.insert", 200, || { let mut o = envelope.outputs.clone(); o.insert("x", node_output(&envelope)); });
+        time("outputs.json_len", 200, || { let _ = envelope.outputs.json_len(); });
+        time("push_log", 200, || { let mut e = envelope.clone(); push_log(&mut e, "x".into()); });
+        time("render", 200, || { let _ = render("{{ meta.name }} {{ text }} {{ program.seo.h1 }}", &Fields(&envelope)); });
+        time("envelope clone", 200, || { let _ = envelope.clone(); });
     }
 }

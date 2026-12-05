@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUp, Bot, Check, ClipboardList, Pencil, Plus, Settings2, Square, Trash2 } from 'lucide-react';
 import { agentLoginCommand, agentName, api, type Agent, type AgentSelection, type Fields, type Kind, message, providerModels, providerSettings, saveProviderSettings, type ProviderSettings } from './api';
@@ -44,9 +44,20 @@ function short(text: string, limit = 46) {
 const foldChars = 900;
 const foldLines = 18;
 
-function LongText({ text }: { text: string }) {
+/** Длинный ли текст: строки считаем до порога, не разбивая весь ответ. */
+function isLong(text: string) {
+  if (text.length > foldChars) return true;
+  let lines = 1;
+  for (let index = text.indexOf('\n'); index !== -1; index = text.indexOf('\n', index + 1)) {
+    if (++lines > foldLines) return true;
+  }
+  return false;
+}
+
+// Ленту не перерисовываем на каждое нажатие клавиши в поле задания.
+const LongText = memo(function LongText({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
-  const long = text.length > foldChars || text.split('\n').length > foldLines;
+  const long = isLong(text);
   if (!long) return <pre>{text}</pre>;
   return <>
     <pre className={open ? undefined : 'folded'}>{text}</pre>
@@ -54,7 +65,7 @@ function LongText({ text }: { text: string }) {
       {open ? 'Свернуть' : 'Показать полностью'}
     </button>
   </>;
-}
+});
 
 function cleanTurns(value: unknown): Turn[] {
   return Array.isArray(value)
@@ -191,13 +202,28 @@ export function AgentPanel({ kind, context, apply, outputField, instructionSuffi
     composer.current?.focus();
   }, [chat.id]);
 
+  // История всех чатов весит много, поэтому пишем её после паузы в наборе,
+  // а при уходе со страницы или закрытии панели — сразу.
+  const pendingHistory = useRef<Notebook | null>(null);
+  const flushHistory = useCallback(() => {
+    const value = pendingHistory.current;
+    if (!historyKey || !value) return;
+    pendingHistory.current = null;
+    try {
+      localStorage.setItem(historyKey,JSON.stringify({active:value.active,
+        chats:value.chats.map((item) => ({...item,turns:item.turns.slice(-80)}))}));
+    } catch { if (mounted.current) setError('Не удалось сохранить историю в браузере.'); }
+  }, [historyKey]);
   useEffect(() => {
     if (!historyKey) return;
-    try {
-      localStorage.setItem(historyKey,JSON.stringify({active:notebook.active,
-        chats:notebook.chats.map((item) => ({...item,turns:item.turns.slice(-80)}))}));
-    } catch { setError('Не удалось сохранить историю в браузере.'); }
-  }, [historyKey,notebook]);
+    pendingHistory.current = notebook;
+    const timer = window.setTimeout(flushHistory, 400);
+    return () => window.clearTimeout(timer);
+  }, [historyKey,notebook,flushHistory]);
+  useEffect(() => {
+    window.addEventListener('pagehide', flushHistory);
+    return () => { window.removeEventListener('pagehide', flushHistory); flushHistory(); };
+  }, [flushHistory]);
 
   useEffect(() => {
     if (view?.status !== 'done' || !view.text) return;
@@ -485,6 +511,7 @@ export function AgentPanel({ kind, context, apply, outputField, instructionSuffi
 
   const outputName = 'Прогул';
   const visibleAnswer = historyKey && !generating ? savedAnswer : view?.text;
+  const shownAnswer = useMemo(() => visibleAnswer ? displayAnswer?.(visibleAnswer) ?? visibleAnswer : '', [visibleAnswer, displayAnswer]);
   const lastAssignment = historyKey ? (sending ? instruction || turns.at(-1)?.text : turns.filter((turn) => turn.role === 'Ты').at(-1)?.text) : undefined;
   const assignmentStage = view?.status === 'stopping' ? 'Останавливаю задание…'
     : generating ? 'Прогул обрабатывает задание…' : sending ? 'Готовлю задание к запуску…' : undefined;
@@ -592,7 +619,7 @@ export function AgentPanel({ kind, context, apply, outputField, instructionSuffi
     {generating && !view?.text && <p className="muted">Прогул готовит ответ…</p>}
     {!!visibleAnswer && <div className="agent-output">
       {replyName}
-      {generating && displayAnswer ? <pre>Готовлю ответ…</pre> : <LongText text={displayAnswer?.(visibleAnswer) ?? visibleAnswer}/>}
+      {generating && displayAnswer ? <pre>Готовлю ответ…</pre> : <LongText text={shownAnswer}/>}
       {apply && view?.status === 'done' && <button className="button" disabled={pending}
         onClick={() => apply(visibleAnswer, view.turnModel ?? null)}><Check size={17}/>{applyLabel}</button>}
       {!pending && !generating && answerAction?.(visibleAnswer, chat.id)}

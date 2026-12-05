@@ -4,7 +4,7 @@ import { api, type Fields } from './api';
 export type ConfigField = {
   key: string;
   label: string;
-  type: 'select' | 'text' | 'number' | 'template' | 'draft' | 'agent' | 'map' | 'model' | 'photos';
+  type: 'select' | 'text' | 'number' | 'template' | 'draft' | 'agent' | 'map' | 'model' | 'photos' | 'cases';
   default?: unknown;
   hint?: string;
   placeholder?: string;
@@ -158,6 +158,39 @@ export function toFlow(graph: Graph, specs: NodeSpec[]): ScenarioFlowNode[] {
   });
 }
 
+/** Именованный выход ноды: ветка условия или развилки. */
+export type NodePort = { id: string; label: string };
+
+/** Сколько веток может быть у «Развилки» (плюс «иначе»). */
+export const MAX_CASES = 6;
+
+export function switchCases(config: Fields): string[] {
+  return (Array.isArray(config.cases) ? config.cases : [])
+    .map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, MAX_CASES);
+}
+
+/**
+ * Выходы ноды. null — один обычный выход без имени, пустой список — выходов нет
+ * («Завершить»). Порядок совпадает с порядком веток на сервере.
+ */
+export function nodePorts(kind: string, config: Fields): NodePort[] | null {
+  if (kind === 'condition') return [{ id:'true', label:'да' }, { id:'false', label:'нет' }];
+  if (kind === 'switch') {
+    return [...switchCases(config).map((label, index) => ({ id:'case' + (index + 1), label })), { id:'default', label:'иначе' }];
+  }
+  if (kind === 'stop') return [];
+  return null;
+}
+
+/** Ранг ветки для обхода: да, нет, варианты по порядку, «иначе» последней. */
+function portRank(port?: string | null) {
+  if (!port || port === 'true') return 0;
+  if (port === 'false') return 1;
+  if (port === 'default') return 99;
+  const index = /^case(\d+)$/.exec(port);
+  return index ? Number(index[1]) : 50;
+}
+
 export type FlowEdge = {
   id: string;
   source: string;
@@ -196,7 +229,7 @@ export function toGraph(nodes: ScenarioFlowNode[], edges: FlowEdge[], limits: Li
   };
 }
 
-/** Порядок шагов: обход от узла без входящих, ветка «да» раньше ветки «нет». */
+/** Порядок шагов: обход от узла без входящих, ветки в порядке выходов ноды. */
 export function chainOrder(nodes: { id: string }[], edges: FlowEdge[], startId?: string): string[] {
   if (!nodes.length) return [];
   const incoming = new Set(edges.map((edge) => edge.target));
@@ -211,14 +244,42 @@ export function chainOrder(nodes: { id: string }[], edges: FlowEdge[], startId?:
     order.push(current);
     const exits = edges
       .filter((edge) => edge.source === current)
-      .sort((left, right) => Number(left.sourceHandle === 'false') - Number(right.sourceHandle === 'false'));
+      .sort((left, right) => portRank(left.sourceHandle) - portRank(right.sourceHandle));
     for (const exit of [...exits].reverse()) stack.push(exit.target);
   }
   return order;
 }
 
 /** Одна строка про настройки узла — чтобы карточка на холсте что-то говорила. */
+function clip(value: string, size = 34) {
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text.length > size ? text.slice(0, size) + '…' : text;
+}
+
+function optionLabel(spec: NodeSpec, key: string, value: unknown) {
+  const field = spec.config.find((item) => item.key === key);
+  const raw = String(value ?? field?.default ?? '');
+  return field?.options?.find((option) => option.value === raw)?.label ?? raw;
+}
+
 export function configSummary(spec: NodeSpec, config: Fields): string {
+  // У логических нод своя короткая сводка: так карточка читается без открытия настроек.
+  if (spec.type === 'switch') {
+    const cases = switchCases(config);
+    return cases.length ? clip(String(config.value ?? ''), 22) + ' → ' + clip(cases.join(' · '), 40) : spec.summary;
+  }
+  if (spec.type === 'transform') {
+    const operation = optionLabel(spec, 'operation', config.operation);
+    return config.target === 'var' ? operation + ' → vars.' + String(config.variable ?? 'result') : operation;
+  }
+  if (spec.type === 'variables') {
+    const names = Object.keys(config.values && typeof config.values === 'object' ? config.values : {});
+    return names.length ? clip(names.map((name) => 'vars.' + name).join(', '), 44) : spec.summary;
+  }
+  if (spec.type === 'stop') {
+    const action = optionLabel(spec, 'action', config.action);
+    return config.message ? action + ' · ' + clip(String(config.message), 30) : action;
+  }
   const parts: string[] = [];
   for (const field of spec.config) {
     if (!['select', 'text', 'template', 'agent'].includes(field.type)) continue;
