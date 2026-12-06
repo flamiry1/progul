@@ -10,7 +10,7 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo,
         schema::{
-            CancelNotification, ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest,
+            CancelNotification, ContentBlock, ImageContent, InitializeRequest, McpServer, NewSessionRequest, PromptRequest,
             RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
             SessionConfigOption, SessionConfigOptionValue, SessionConfigValueId, SessionId,
             SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
@@ -89,6 +89,33 @@ pub struct View {
 struct Session {
     tx: mpsc::Sender<Command>,
     state: watch::Sender<View>,
+    started: std::time::Instant,
+}
+
+/// Освобождает место под новую сессию. Закрытые сессии убираются сразу. Если лимит
+/// всё равно достигнут, закрывается самая давняя сессия, за которой никто не следит
+/// и которая не пишет ответ: обычно это чат из закрытой или перезагруженной вкладки.
+/// Такой чат при возврате сам откроет новую сессию.
+fn make_room(sessions: &mut HashMap<String, Session>) -> Result<()> {
+    sessions.retain(|_, session| !session.tx.is_closed());
+    if sessions.len() < MAX_SESSIONS {
+        return Ok(());
+    }
+    let idle = sessions
+        .iter()
+        .filter(|(_, session)| {
+            session.state.receiver_count() == 0
+                && !matches!(session.state.borrow().status.as_str(), "connecting" | "generating" | "stopping")
+        })
+        .min_by_key(|(_, session)| session.started)
+        .map(|(id, _)| id.clone());
+    let Some(id) = idle else {
+        return Err(Error::conflict("Закройте одну из сессий ассистента"));
+    };
+    if let Some(session) = sessions.remove(&id) {
+        let _ = session.tx.try_send(Command::Close);
+    }
+    Ok(())
 }
 
 struct CloseSessionOnDrop(mpsc::Sender<Command>);
@@ -103,6 +130,8 @@ pub struct Agents {
     sessions: Mutex<HashMap<String, Session>>,
     home: PathBuf,
     store: Arc<Store>,
+    /// Адрес локального API для встроенного MCP-сервера.
+    local_api: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -259,7 +288,14 @@ impl Agents {
             sessions: Mutex::new(HashMap::new()),
             home,
             store,
+            local_api: None,
         }
+    }
+
+    /// Включает встроенный MCP-сервер: агент будет обращаться к API приложения по этому адресу.
+    pub fn with_local_api(mut self, url: String) -> Self {
+        self.local_api = Some(url);
+        self
     }
 
     pub fn providers(&self) -> Value {
@@ -305,10 +341,7 @@ impl Agents {
             .executable()
             .ok_or_else(|| Error::bad("Это подключение пока недоступно. Выберите другое в настройках"))?;
         let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, s| !s.tx.is_closed());
-        if sessions.len() >= MAX_SESSIONS {
-            return Err(Error::conflict("Закройте одну из сессий ассистента"));
-        }
+        make_room(&mut sessions)?;
         let id = Uuid::new_v4().to_string();
         let view = View {
             id: id.clone(),
@@ -327,6 +360,12 @@ impl Agents {
         }
         std::fs::create_dir_all(&work).map_err(Error::internal)?;
         let transport = profile.transport(&path, &home)?;
+        // Мост к Codex на Mac сам задаёт список MCP-серверов: процессы из контейнера там не запустить.
+        let mcp = if profile.id == "codex" && codex_on_mac() {
+            Vec::new()
+        } else {
+            crate::mcp::session_servers(&crate::mcp::settings(&self.store), self.local_api.as_deref())
+        };
         let (state, _) = watch::channel(view.clone());
         let (tx, rx) = mpsc::channel(16);
         sessions.insert(
@@ -334,11 +373,12 @@ impl Agents {
             Session {
                 tx,
                 state: state.clone(),
+                started: std::time::Instant::now(),
             },
         );
         let store = Arc::clone(&self.store);
         tokio::spawn(async move {
-            run(transport, work.clone(), state, rx, store).await;
+            run(transport, work.clone(), state, rx, store, mcp).await;
             if let Err(error) = tokio::fs::remove_dir_all(work).await {
                 eprintln!(
                     "Не удалось очистить временную папку сессии: {}",
@@ -361,10 +401,7 @@ impl Agents {
             return Err(Error::bad("Укажите идентификатор модели в настройках ассистента"));
         }
         let mut sessions = self.sessions.lock().await;
-        sessions.retain(|_, s| !s.tx.is_closed());
-        if sessions.len() >= MAX_SESSIONS {
-            return Err(Error::conflict("Закройте одну из сессий ассистента"));
-        }
+        make_room(&mut sessions)?;
         let id = Uuid::new_v4().to_string();
         let view = View {
             id: id.clone(),
@@ -383,6 +420,7 @@ impl Agents {
             Session {
                 tx,
                 state: state.clone(),
+                started: std::time::Instant::now(),
             },
         );
         let store = Arc::clone(&self.store);
@@ -626,6 +664,7 @@ async fn run(
     state: watch::Sender<View>,
     mut rx: mpsc::Receiver<Command>,
     store: Arc<Store>,
+    mcp: Vec<(String, Value)>,
 ) {
     let current = state.clone();
     let notification_state = state.clone();
@@ -665,8 +704,14 @@ async fn run(
             let methods=init.auth_methods.iter().filter_map(|method| serde_json::to_value(method).ok())
                 .filter_map(|value| value["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
             current.send_modify(|view| view.auth_methods=methods);
+            let capabilities=crate::mcp::Capabilities::from_initialize(&serde_json::to_value(&init).unwrap_or_default());
+            let (servers,skipped)=crate::mcp::supported(mcp,capabilities);
+            if !skipped.is_empty() {
+                eprintln!("Прогул: агент не поддерживает HTTP/SSE MCP, пропущены серверы: {}",skipped.join(", "));
+            }
+            let servers=servers.into_iter().filter_map(|server| serde_json::from_value::<McpServer>(server).ok()).collect::<Vec<_>>();
             let opened=tokio::time::timeout(REQUEST_TIMEOUT,
-                connection.send_request(NewSessionRequest::new(work)).block_task()).await;
+                connection.send_request(NewSessionRequest::new(work).mcp_servers(servers)).block_task()).await;
             let response=match opened {
                 Ok(Ok(value))=>value,
                 Ok(Err(error)) if error.code == ErrorCode::AUTH_REQUIRED => {
@@ -991,4 +1036,47 @@ async fn run_api(
         }
     }
     state.send_modify(|view| view.status = "closed".into());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(status: &str, age: u64) -> (Session, mpsc::Receiver<Command>) {
+        let (tx, rx) = mpsc::channel(4);
+        let (state, _) = watch::channel(View {
+            id: String::new(), agent: "codex".into(), status: status.into(), options: vec![],
+            text: String::new(), turn_model: None, error: None, auth_methods: vec![],
+        });
+        let started = std::time::Instant::now() - Duration::from_secs(age);
+        (Session { tx, state, started }, rx)
+    }
+
+    #[test]
+    fn full_pool_closes_the_oldest_unwatched_idle_session() {
+        let mut sessions = HashMap::new();
+        let mut receivers = Vec::new();
+        let mut watchers = Vec::new();
+        for index in 0..MAX_SESSIONS {
+            let status = if index == 0 { "generating" } else { "ready" };
+            let (entry, rx) = session(status, 100 - index as u64);
+            if index == 1 { watchers.push(entry.state.subscribe()); }
+            receivers.push(rx);
+            sessions.insert(format!("s{index}"), entry);
+        }
+        make_room(&mut sessions).unwrap();
+        // s0 пишет ответ, за s1 следит вкладка, поэтому закрывается самая давняя из остальных — s2.
+        assert!(!sessions.contains_key("s2"));
+        assert_eq!(sessions.len(), MAX_SESSIONS - 1);
+        assert!(matches!(receivers[2].try_recv(), Ok(Command::Close)));
+
+        let busy: HashMap<_, _> = (0..MAX_SESSIONS).map(|index| {
+            let (entry, rx) = session("generating", 0);
+            receivers.push(rx);
+            (format!("b{index}"), entry)
+        }).collect();
+        let mut busy = busy;
+        assert!(make_room(&mut busy).is_err());
+        drop(watchers);
+    }
 }

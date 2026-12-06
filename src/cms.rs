@@ -1892,7 +1892,7 @@ mod tests {
         expected["photosId"] = attachments;
         assert_eq!(data.lock().await.tour, expected);
 
-        let url = "https://images.pexels.com/photos/13.jpg";
+        let url = "https://upload.wikimedia.org/wikipedia/commons/1/13/Neva.jpg";
         let key = uuid::Uuid::new_v4();
         let audit = store.start_write("photo//upload/photo/retry.jpg", &Value::Null,
             &json!({"src":"/upload/photo/retry.jpg","uploadKey":key}), true).unwrap();
@@ -1908,7 +1908,7 @@ mod tests {
         let mut input = json!({
             "kind":"tour","target":{"id":1702,"base":{"id":1702,"photosId":[]}},
             "photosOnly":true,"retryFrom":id,"fields":{},"operations":[],
-            "photos":[{"url":url,"title":"Новое фото","fileTitle":"Новое фото","credit":"Pexels","source":"https://www.pexels.com/photo/13/","label":""}]
+            "photos":[{"url":url,"title":"Новое фото","fileTitle":"Новое фото","credit":"Wikimedia Commons","source":"https://commons.wikimedia.org/wiki/File:Neva.jpg","label":""}]
         });
         for (retry_id, previous) in [(retry,id),(uuid::Uuid::new_v4(),retry)] {
             input["retryFrom"] = json!(previous);

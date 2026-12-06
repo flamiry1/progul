@@ -82,8 +82,6 @@ def main():
         sys.exit("Мост Codex не открыл порт 4311. Проверьте .codex-host/bridge.log")
     if not args.bridge_only:
         compose = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.codex-host.yaml"]
-        if all((root / ".secrets" / key).is_file() for key in ("pexels_api_key", "unsplash_access_key")):
-            compose += ["-f", "compose.photos.yaml"]
         if args.cms:
             compose += ["-f", "compose.cms.yaml"]
         subprocess.run(compose + ["up", "-d", "--build"], cwd=root, check=True)

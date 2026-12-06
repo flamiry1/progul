@@ -5,7 +5,7 @@ import { AgentPanel, type AssignmentWork } from './AgentPanel';
 import { api, labels, message, upload, type AgentSelection, type Draft, type Fields, type MaterialKind, type ProgramKind, type Service } from './api';
 import { editorialTasks, hasMaterialResult, isEditorialTask, MaterialReview, materialPages, materialTask, saveMaterialResult } from './AssistantMaterials';
 import { Dropdown, Field, Empty, Notice } from './components';
-import { allPhotoBanks, cmsPhotoId, PhotoBankCheckboxes, photoSourceName, selectPhotoBankMessage, type PhotoBank, type Picture } from './PhotoEditor';
+import { allPhotoBanks, cmsPhotoId, PhotoBankCheckboxes, photoSourceName, selectPhotoBankMessage, usablePhotoBanks, type PhotoBank, type Picture } from './PhotoEditor';
 import { PhotoSearchProgress, type PhotoActivity } from './PhotoSearchProgress';
 import { ProgramReviewCard, type ProgramPhoto } from './ProgramReviewCard';
 import { prepareProgramPlan, programAgentFormat, programFields, type ProgramPlan } from './programAgent';
@@ -468,7 +468,8 @@ export function ProgramAssistant({ service, drafts, refreshDrafts, chatSidebar, 
   const updatingPhotosOnly = canChooseUpdateScope && photosOnly;
   const updateScope = updatingPhotosOnly ? 'photos' : includePhotos ? 'both' : 'card';
   const searchPhotos = updatingPhotosOnly || includePhotos;
-  const [photoSources,setPhotoSources] = useSessionState('progulki.assistant.photoSources',() => allPhotoBanks);
+  const [savedPhotoSources,setPhotoSources] = useSessionState<PhotoBank[]>('progulki.assistant.photoSources',() => allPhotoBanks);
+  const photoSources = usablePhotoBanks(savedPhotoSources);
   const pickingPhotos = material === 'photos' || (!material && searchPhotos);
   const [photoSeason,setPhotoSeason] = useState<PhotoSeason>(() => {
     const saved = readLocal<PhotoSeason>(photoSeasonKey);
@@ -520,8 +521,11 @@ export function ProgramAssistant({ service, drafts, refreshDrafts, chatSidebar, 
   useEffect(() => {
     try { localStorage.setItem(reviewsKey,JSON.stringify(reviews)); }
     catch { setError('Не удалось сохранить варианты на проверку в браузере.'); }
-    // Счётчик в навигации обновляется по этому событию.
-    window.dispatchEvent(new Event('progulki:reviews'));
+    // Счётчик в навигации обновляется по этому событию: число передаём сразу,
+    // чтобы навигация не перечитывала и не разбирала всё хранилище проверок.
+    const waiting = Object.values(reviews.chats).reduce((sum, history) => sum + (Array.isArray(history?.versions)
+      ? history.versions.filter((version) => !version.status || version.status === 'sending').length : 0), 0);
+    window.dispatchEvent(new CustomEvent('progulki:reviews', { detail: waiting }));
   }, [reviews]);
 
   // Открылся чат — старые проверки без привязки переезжают в него.
@@ -553,7 +557,7 @@ export function ProgramAssistant({ service, drafts, refreshDrafts, chatSidebar, 
 
   function repeatPhotoSearch(owner: string, item: Review, stop?: string) {
     setError('');
-    const sources = stop ? item.check?.sources ?? allPhotoBanks : photoSources;
+    const sources = stop ? usablePhotoBanks(item.check?.sources) : photoSources;
     if (!sources.length) {
       setError(selectPhotoBankMessage);
       return;

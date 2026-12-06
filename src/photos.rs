@@ -1,5 +1,5 @@
 use crate::{
-    cms::{image_type, read_runtime_secret},
+    cms::image_type,
     error::{Error, Result},
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -235,6 +235,9 @@ fn area_from_page(page: &Value) -> Option<PhotoArea> {
     Some(PhotoArea { center, radius_km })
 }
 
+/// «Прогулки» берут фото только с Wikimedia Commons: Pexels и Unsplash больше не используются.
+pub const RETIRED_BANKS_MESSAGE: &str = "Pexels и Unsplash больше не используются: фото ищем на Wikimedia Commons";
+
 pub async fn search(query: &str, platform: &str, provider: &str) -> Result<Vec<Photo>> {
     Ok(search_page(query, platform, provider, 1).await?.photos)
 }
@@ -266,7 +269,7 @@ pub async fn search_page(
     let http = client()?;
     match provider {
         "commons" => commons(&http, query, platform, page).await,
-        "pexels" | "unsplash" => stock(&http, query, platform, provider, page).await,
+        "pexels" | "unsplash" => Err(Error::bad(RETIRED_BANKS_MESSAGE)),
         _ => Err(Error::bad("Неизвестный источник фото")),
     }
 }
@@ -501,299 +504,6 @@ fn commons_capture_date(value: &str) -> Option<String> {
     Some(date.to_string())
 }
 
-fn stock_key(name: &str, label: &str) -> Result<String> {
-    read_runtime_secret(name)?
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| Error::bad(format!("Подключите ключ API {label}")))
-}
-
-async fn stock(
-    http: &Client,
-    query: &str,
-    platform: &str,
-    provider: &str,
-    page: u32,
-) -> Result<PhotoPage> {
-    let (endpoint, label, auth, collection, per_page) = if provider == "pexels" {
-        (
-            "https://api.pexels.com/v1/search",
-            "Pexels",
-            stock_key("PEXELS_API_KEY", "Pexels")?,
-            "photos",
-            "36",
-        )
-    } else {
-        (
-            "https://api.unsplash.com/search/photos",
-            "Unsplash",
-            format!(
-                "Client-ID {}",
-                stock_key("UNSPLASH_ACCESS_KEY", "Unsplash")?
-            ),
-            "results",
-            "30",
-        )
-    };
-    let mut request = http
-        .get(endpoint)
-        .header("Authorization", auth)
-        .query(&[("query", query), ("per_page", per_page)])
-        .query(&[("page", page)]);
-    if platform == "site" {
-        request = request.query(&[("orientation", "landscape")]);
-    }
-    let value: Value = request
-        .send()
-        .await
-        .map_err(|_| Error::upstream(format!("{label} не ответил")))?
-        .error_for_status()
-        .map_err(|error| stock_error(label, error))?
-        .json()
-        .await
-        .map_err(|_| Error::upstream(format!("Не удалось прочитать результаты {label}")))?;
-    let rows = value[collection]
-        .as_array()
-        .ok_or_else(|| Error::upstream(format!("{label} вернул неизвестный формат")))?;
-    let mut seen = HashSet::new();
-    Ok(PhotoPage {
-        photos: rows
-            .iter()
-            .filter_map(|row| stock_photo(row, provider, platform))
-            .filter(|photo| seen.insert(photo.id.clone()))
-            .collect(),
-        has_more: if provider == "pexels" {
-            value["next_page"]
-                .as_str()
-                .is_some_and(|url| !url.is_empty())
-        } else {
-            value["total_pages"]
-                .as_u64()
-                .is_some_and(|total| u64::from(page) < total)
-        },
-        result_ids: rows
-            .iter()
-            .filter_map(|row| {
-                row["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| row["id"].as_u64().map(|id| id.to_string()))
-            })
-            .collect(),
-    })
-}
-
-fn stock_error(label: &str, error: reqwest::Error) -> Error {
-    let detail = match error.status().map(|status| status.as_u16()) {
-        Some(401 | 403) => "отклонил ключ API",
-        Some(429) => "достиг лимита запросов",
-        _ => "отклонил запрос",
-    };
-    Error::upstream(format!("{label} {detail}"))
-}
-
-fn unsplash_referral(link: &str) -> Option<String> {
-    if !is_https_host(link, "unsplash.com") {
-        return None;
-    }
-    let mut url = Url::parse(link).ok()?;
-    url.query_pairs_mut()
-        .append_pair("utm_source", "progulki_editorial")
-        .append_pair("utm_medium", "referral");
-    Some(url.into())
-}
-
-fn unsplash_download(link: &str) -> Option<Url> {
-    if !is_https_host(link, "api.unsplash.com") {
-        return None;
-    }
-    let url = Url::parse(link).ok()?;
-    let path: Vec<_> = url.path_segments()?.collect();
-    match path.as_slice() {
-        ["photos", id, "download"]
-            if !id.is_empty()
-                && id.len() <= 64
-                && id
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') =>
-        {
-            Some(url)
-        }
-        _ => None,
-    }
-}
-
-fn unsplash_location(row: &Value) -> Option<ShootingLocation> {
-    let location = &row["location"];
-    let text = |key| {
-        location[key]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .chars()
-            .take(100)
-            .collect::<String>()
-    };
-    let (name, city, country) = (text("name"), text("city"), text("country"));
-    let coordinates = Coordinates::read(
-        &location["position"]["latitude"],
-        &location["position"]["longitude"],
-    );
-    (!name.is_empty() || !city.is_empty() || !country.is_empty() || coordinates.is_some())
-        .then_some(ShootingLocation {
-            name,
-            city,
-            country,
-            coordinates,
-        })
-}
-
-pub async fn unsplash_photo_location(
-    http: &Client,
-    photo: &Photo,
-) -> Result<Option<ShootingLocation>> {
-    let mut url = unsplash_download(&photo.download_location)
-        .ok_or_else(|| Error::bad("Не удалось открыть карточку фото на Unsplash"))?;
-    url.path_segments_mut()
-        .map_err(|_| Error::bad("Не удалось открыть карточку фото на Unsplash"))?
-        .pop();
-    url.set_query(None);
-    let key = stock_key("UNSPLASH_ACCESS_KEY", "Unsplash")?;
-    let result: Value = http
-        .get(url)
-        .header("Authorization", format!("Client-ID {key}"))
-        .send()
-        .await
-        .map_err(|_| Error::upstream("Unsplash не ответил"))?
-        .error_for_status()
-        .map_err(|error| stock_error("Unsplash", error))?
-        .json()
-        .await
-        .map_err(|_| Error::upstream("Не удалось прочитать место съёмки на Unsplash"))?;
-    Ok(unsplash_location(&result))
-}
-
-fn stock_photo(row: &Value, provider: &str, platform: &str) -> Option<Photo> {
-    let (width, height) = (row["width"].as_u64()?, row["height"].as_u64()?);
-    if !fits(width, height, platform) {
-        return None;
-    }
-    let (
-        id,
-        title,
-        url,
-        thumbnail,
-        source,
-        author,
-        author_url,
-        license,
-        license_url,
-        download_location,
-        host,
-    ) = if provider == "pexels" {
-        let source = row["url"].as_str()?;
-        let author_url = row["photographer_url"].as_str()?;
-        if !is_https_host(source, "www.pexels.com") || !is_https_host(author_url, "www.pexels.com")
-        {
-            return None;
-        }
-        (
-            row["id"].as_u64()?.to_string(),
-            row["alt"].as_str(),
-            row["src"]["original"].as_str()?,
-            row["src"]["medium"].as_str()?,
-            source.to_owned(),
-            row["photographer"].as_str()?,
-            author_url.to_owned(),
-            "Pexels License",
-            "https://www.pexels.com/license/",
-            "",
-            "images.pexels.com",
-        )
-    } else {
-        let download = row["links"]["download_location"].as_str()?;
-        unsplash_download(download)?;
-        (
-            row["id"].as_str()?.to_owned(),
-            row["description"]
-                .as_str()
-                .or_else(|| row["alt_description"].as_str()),
-            row["urls"]["regular"].as_str()?,
-            row["urls"]["small"].as_str()?,
-            unsplash_referral(row["links"]["html"].as_str()?)?,
-            row["user"]["name"].as_str()?,
-            unsplash_referral(row["user"]["links"]["html"].as_str()?)?,
-            "Unsplash License",
-            "https://unsplash.com/license",
-            download,
-            "images.unsplash.com",
-        )
-    };
-    if author.trim().is_empty() || !is_https_host(url, host) || !is_https_host(thumbnail, host) {
-        return None;
-    }
-    Some(Photo {
-        id: format!("{provider}-{id}"),
-        title: title
-            .filter(|title| !title.trim().is_empty())
-            .unwrap_or("Фото")
-            .to_owned(),
-        url: url.into(),
-        thumbnail: thumbnail.into(),
-        source,
-        author: author.into(),
-        license: license.into(),
-        license_url: license_url.into(),
-        width,
-        height,
-        author_url,
-        provider: provider.into(),
-        download_location: download_location.into(),
-        download_url: if provider == "unsplash" {
-            row["urls"]["full"]
-                .as_str()
-                .filter(|url| is_https_host(url, "images.unsplash.com"))
-                .unwrap_or_default()
-                .into()
-        } else {
-            String::new()
-        },
-        location: if provider == "unsplash" {
-            unsplash_location(row)
-        } else {
-            None
-        },
-        description: String::new(),
-        captured_on: None,
-    })
-}
-
-pub async fn select_unsplash(link: &str) -> Result<()> {
-    let url =
-        unsplash_download(link).ok_or_else(|| Error::bad("Недействительная ссылка Unsplash"))?;
-    let key = stock_key("UNSPLASH_ACCESS_KEY", "Unsplash")?;
-    client()?
-        .get(url)
-        .header("Authorization", format!("Client-ID {key}"))
-        .send()
-        .await
-        .map_err(|_| Error::upstream("Unsplash не ответил"))?
-        .error_for_status()
-        .map_err(|error| stock_error("Unsplash", error))?;
-    Ok(())
-}
-
-pub fn valid_unsplash_selection(value: &Value) -> bool {
-    serde_json::from_value::<Photo>(value.clone()).is_ok_and(|photo| {
-        photo.provider == "unsplash"
-            && photo.id.starts_with("unsplash-")
-            && is_https_host(&photo.url, "images.unsplash.com")
-            && is_https_host(&photo.thumbnail, "images.unsplash.com")
-            && is_https_host(&photo.source, "unsplash.com")
-            && is_https_host(&photo.author_url, "unsplash.com")
-            && !photo.author.trim().is_empty()
-    })
-}
-
 fn is_https_host(string: &str, host: &str) -> bool {
     Url::parse(string).is_ok_and(|url| {
         url.scheme() == "https"
@@ -864,30 +574,18 @@ const CMS_PHOTO_MIN_WIDTH: u32 = 960;
 const CMS_PHOTO_BYTES: usize = 2 * 1024 * 1024;
 
 pub async fn download_for_cms(url: &str, thumbnail: Option<&str>, enhance: bool) -> Result<Vec<u8>> {
-    if !["images.pexels.com", "upload.wikimedia.org"]
-        .iter()
-        .any(|host| is_https_host(url, host))
-    {
-        return Err(Error::bad(
-            "Для загрузки выберите фотографию из Pexels или Wikimedia Commons",
-        ));
+    if !is_https_host(url, "upload.wikimedia.org") {
+        return Err(Error::bad("Для загрузки выберите фотографию с Wikimedia Commons"));
     }
-    let mut url = Url::parse(url).map_err(Error::internal)?;
+    let url = Url::parse(url).map_err(Error::internal)?;
     let http = client()?;
     let mut candidates = Vec::new();
-    if url.host_str() == Some("images.pexels.com") {
-        for width in [CMS_PHOTO_WIDTH, CMS_PHOTO_MIN_WIDTH] {
-            url.set_query(Some(&format!("auto=compress&cs=tinysrgb&fm=jpg&w={width}")));
-            candidates.push((url.clone(), CMS_PHOTO_BYTES));
+    for width in [CMS_PHOTO_MIN_WIDTH, CMS_PHOTO_WIDTH] {
+        if let Some(sized) = thumbnail.and_then(|thumb| commons_upload_thumbnail(thumb, width)) {
+            candidates.push((sized, 8 * 1024 * 1024));
         }
-    } else {
-        for width in [CMS_PHOTO_MIN_WIDTH, CMS_PHOTO_WIDTH] {
-            if let Some(sized) = thumbnail.and_then(|thumb| commons_upload_thumbnail(thumb, width)) {
-                candidates.push((sized, 8 * 1024 * 1024));
-            }
-        }
-        candidates.push((url, 24 * 1024 * 1024));
     }
+    candidates.push((url, 24 * 1024 * 1024));
 
     let mut failure = Error::bad(format!(
         "Не нашлась версия фото шириной {CMS_PHOTO_MIN_WIDTH}–{CMS_PHOTO_WIDTH} px и размером до 2 МБ"

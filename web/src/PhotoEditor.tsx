@@ -17,60 +17,30 @@ export function photoShootingPlace(photo: Picture) {
     || (place.coordinates ? 'Есть координаты съёмки' : ''));
 }
 
-export function UnsplashDownload({ photo, title }: { photo: Picture; title?: string }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const url = safeUrl(photo.download_url || photo.url);
-  const source = safeUrl(photo.source);
-
-  async function save() {
-    setBusy(true);
-    setError('');
-    try {
-      const response = await fetch(url, { credentials:'omit', redirect:'error' });
-      if (!response.ok) throw new Error('Unsplash не отдал файл.');
-      const file = await response.blob();
-      const extension = file.type === 'image/jpeg' ? 'jpg' : file.type === 'image/png' ? 'png' : file.type === 'image/webp' ? 'webp' : undefined;
-      if (!extension || !file.size) throw new Error('Unsplash не отдал изображение.');
-      await api('/photos/unsplash/select', 'POST', { download_location:photo.download_location });
-      const objectUrl = URL.createObjectURL(file);
-      const link = document.createElement('a');
-      const name = (title || photo.title || 'unsplash').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').slice(0,120).trim();
-      link.href = objectUrl;
-      link.download = (name || 'unsplash') + '.' + extension;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
-    } catch (failure) {
-      setError(failure instanceof TypeError ? 'Не удалось скачать фото с Unsplash.' : message(failure));
-    } finally { setBusy(false); }
-  }
-
-  if (photo.provider !== 'unsplash') return null;
-  if (!url.startsWith('https://images.unsplash.com/') || !photo.download_location) {
-    return source ? <a href={source} target="_blank" rel="noreferrer">Открыть на Unsplash</a> : null;
-  }
-  return <>
-    <button className="button compact" type="button" disabled={busy} onClick={() => void save()}>
-      <Download size={15}/>{busy ? 'Скачиваю…' : 'Скачать'}
-    </button>
-    {error && <small role="alert">{error}{source && <> <a href={source} target="_blank" rel="noreferrer">Открыть на Unsplash</a></>}</small>}
-  </>;
-}
-
+/** Где «Прогулки» ищут фото. Pexels и Unsplash больше не используются. */
 const photoBanks = {
   commons: { label:'Wikimedia Commons', url:'https://commons.wikimedia.org/' },
+};
+/** Подписи фотобанков, из которых могли прийти фото в старых проверках. */
+const legacyBanks = {
   pexels: { label:'Pexels', url:'https://www.pexels.com/' },
-  unsplash: { label:'Unsplash', url:'https://unsplash.com/?utm_source=progulki_editorial&utm_medium=referral' },
+  unsplash: { label:'Unsplash', url:'https://unsplash.com/' },
 };
 export type PhotoBank = keyof typeof photoBanks;
 export const allPhotoBanks = Object.keys(photoBanks) as PhotoBank[];
 export const selectPhotoBankMessage = 'Выберите хотя бы один фотобанк.';
 
+/** Оставляет только действующие фотобанки (в браузере могли остаться Pexels и Unsplash). */
+export function usablePhotoBanks(sources: readonly string[] | undefined): PhotoBank[] {
+  const usable = (sources ?? []).filter((source): source is PhotoBank => source in photoBanks);
+  return usable.length ? usable : allPhotoBanks;
+}
+
 export function PhotoBankCheckboxes({ sources, change, disabled }: {
   sources: PhotoBank[]; change: (sources: PhotoBank[]) => void; disabled?: boolean;
 }) {
+  // Выбирать из одного банка незачем — просто говорим, где ищем.
+  if (allPhotoBanks.length === 1) return <small className="muted">Фото ищем на {photoBanks[allPhotoBanks[0]].label}</small>;
   return <div className="row wrap" role="group" aria-label="Где искать фото">
     <span>Где искать фото</span>
     {allPhotoBanks.map((source) => <label key={source} className="check">
@@ -85,14 +55,14 @@ export function PhotoBankCheckboxes({ sources, change, disabled }: {
 export function photoSourceName(photo: Picture) {
   const source = safeUrl(photo.source);
   const host = source.startsWith('https://') ? new URL(source).hostname : '';
-  if (photo.provider === 'pexels' || host === 'www.pexels.com') return photoBanks.pexels.label;
-  if (photo.provider === 'unsplash' || host === 'unsplash.com') return photoBanks.unsplash.label;
+  if (photo.provider === 'pexels' || host === 'www.pexels.com') return legacyBanks.pexels.label;
+  if (photo.provider === 'unsplash' || host === 'unsplash.com') return legacyBanks.unsplash.label;
   if (photo.provider === 'commons' || host === 'commons.wikimedia.org' || String(photo.id).startsWith('commons-')) return photoBanks.commons.label;
   return host;
 }
 
 export function photoCredit(photo: Picture) {
-  const bank = photo.provider === 'pexels' || photo.provider === 'unsplash' ? photoBanks[photo.provider] : undefined;
+  const bank = photo.provider === 'pexels' || photo.provider === 'unsplash' ? legacyBanks[photo.provider] : undefined;
   return bank ? <>{safeUrl(photo.author_url) ? <a href={safeUrl(photo.author_url)} target="_blank" rel="noreferrer">{photo.author}</a> : photo.author}
     {' · '}<a href={safeUrl(photo.source) || bank.url} target="_blank" rel="noreferrer">{bank.label}</a></> : photo.author;
 }
@@ -248,33 +218,25 @@ export function UploadPhoto({ section, service, choose, local = false }: { secti
   </div>;
 }
 
-export function PhotoSearch({ initial, platform, chosen, select, only, max }: {
-  initial: string; platform: string; chosen: Picture[]; select: (photo: Picture) => void; only?: PhotoBank; max?: number;
+export function PhotoSearch({ initial, platform, chosen, select, max }: {
+  initial: string; platform: string; chosen: Picture[]; select: (photo: Picture) => void; max?: number;
 }) {
   const [query, setQuery] = useState(initial);
-  const [sources, setSources] = useState<PhotoBank[]>([only ?? 'commons']);
+  const [sources, setSources] = useState<PhotoBank[]>(allPhotoBanks);
   const [photos, setPhotos] = useState<Picture[]>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [searchError, setSearchError] = useState('');
-  const [selecting, setSelecting] = useState(false);
-  async function choose(photo: Picture) {
+  const selecting = false;
+  function choose(photo: Picture) {
     setError('');
-    if (photo.provider !== 'unsplash') { select(photo); return; }
-    setSelecting(true);
-    try {
-      await api('/photos/unsplash/select', 'POST', { download_location:photo.download_location });
-      select(photo);
-    } catch (failure) { setError(message(failure)); }
-    finally { setSelecting(false); }
+    select(photo);
   }
   return <section className="panel">
-    <div className="section-title"><div className="section-icon"><Search size={18}/></div><h2>Поиск фото
-      {only && <> · <a href={photoBanks[only].url} target="_blank" rel="noreferrer">{photoBanks[only].label}</a></>}
-    </h2></div>
-    {!only && <PhotoBankCheckboxes sources={sources} disabled={busy || selecting} change={(next) => {
+    <div className="section-title"><div className="section-icon"><Search size={18}/></div><h2>Поиск фото</h2></div>
+    <PhotoBankCheckboxes sources={sources} disabled={busy || selecting} change={(next) => {
       setSources(next); setPhotos(undefined); setSearchError(''); setError('');
-    }}/>}
+    }}/>
     <form className="row search-form wrap" onSubmit={async (e) => {
       e.preventDefault();
       if (busy || selecting || !query.trim() || !sources.length) return;
@@ -298,8 +260,7 @@ export function PhotoSearch({ initial, platform, chosen, select, only, max }: {
         <a href={safeUrl(item.source)} target="_blank" rel="noreferrer"><img src={imageSrc(item)} alt={item.title || ''} loading="lazy"/></a>
         <strong>{item.title}</strong><small>{item.width} × {item.height} · {item.license}</small>
         <small>{photoCredit(item)}</small>
-        {item.provider === 'unsplash' && <UnsplashDownload key={item.id} photo={item}/>}
-        <button className="button compact" disabled={selecting || (max !== undefined && chosen.length >= max) || chosen.some((photo) => photo.id === item.id)} onClick={() => void choose(item)}><ImagePlus size={15}/>В подборку</button>
+        <button className="button compact" disabled={selecting || (max !== undefined && chosen.length >= max) || chosen.some((photo) => photo.id === item.id)} onClick={() => choose(item)}><ImagePlus size={15}/>В подборку</button>
       </article>)}
     </div> : <Empty>По этим условиям не нашлось кадров. Попробуй другое название объекта.</Empty>)}
   </section>;

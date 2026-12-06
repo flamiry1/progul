@@ -7,6 +7,7 @@ import { ProgramAssistant } from './ProgramAssistant';
 import { ScenarioEditor } from './ScenarioEditor';
 import { ScenarioList } from './Scenarios';
 import { ScenarioHistory } from './ScenarioHistory';
+import { McpSettings } from './McpSettings';
 
 type Screen = 'assistant' | 'review' | 'scenarios' | 'history' | 'settings';
 
@@ -67,7 +68,8 @@ export function App() {
   const reviewCount = pending + pendingMaterials;
 
   useEffect(() => {
-    const sync = () => setPending(pendingReviews());
+    const sync = (event?: Event) => setPending(event instanceof CustomEvent && typeof event.detail === 'number'
+      ? event.detail : pendingReviews());
     sync();
     window.addEventListener('progulki:reviews', sync);
     window.addEventListener('storage', sync);
@@ -99,22 +101,25 @@ export function App() {
 
   return <div className={`app-frame${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}>
     <aside className="sidebar" id="sidebar">
-      <button className="brand" aria-label="Прогулки" title="Прогулки" onClick={() => navigate('assistant')}>
-        <span className="brand-icon"><Compass size={18} aria-hidden="true"/></span>
-        <strong className="brand-name">Прогулки</strong>
-      </button>
+      <div className="sidebar-head">
+        <button className="brand" aria-label="Прогулки" title="Прогулки" onClick={() => navigate('assistant')}>
+          <span className="brand-icon"><Compass size={16} aria-hidden="true"/></span>
+          <strong className="brand-name">Прогулки</strong>
+        </button>
+        <button className="icon sidebar-toggle" aria-controls="sidebar" aria-expanded={!sidebarCollapsed} aria-label={sidebarAction} title={sidebarAction} onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
+          {sidebarCollapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}
+        </button>
+      </div>
       <nav aria-label="Разделы">
         {SECTIONS.map(({ id, label, icon:Icon }) => <button key={id} className={id===screen?'selected':''} aria-current={id===screen ? 'page' : undefined} aria-label={label} title={label} onClick={() => navigate(id)}><Icon size={18}/><span>{label}</span>{id==='review' && reviewCount>0 && <span className="nav-count" aria-hidden="true">{reviewCount}</span>}</button>)}
       </nav>
       {screen === 'assistant' && !sidebarCollapsed && <div className="chat-sidebar-slot" ref={setChatSidebar}/>}
     </aside>
     <div className="workspace">
-      <header className={'topbar' + (screen === 'assistant' && wideChatHeader ? ' chat-topbar' : '')}>
-        <button className="icon sidebar-toggle" aria-controls="sidebar" aria-expanded={!sidebarCollapsed} aria-label={sidebarAction} title={sidebarAction} onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
-          {sidebarCollapsed ? <PanelLeftOpen size={19}/> : <PanelLeftClose size={19}/>}
-        </button>
-        {screen === 'assistant' && wideChatHeader && <div className="chat-header-slot" ref={setChatHeader}/>}
-      </header>
+      {/* Верхняя полоса нужна только чату: в ней шапка текущего задания. */}
+      {screen === 'assistant' && wideChatHeader && <header className="topbar chat-topbar">
+        <div className="chat-header-slot" ref={setChatHeader}/>
+      </header>}
       <main className={'main' + (screen === 'assistant' ? ' chat-page' : screen === 'scenarios' && scenario ? ' scenario-page' : '')}>
         <Notice error={error}/>
         <div className="assistant-screen" hidden={screen !== 'assistant' && screen !== 'review'}>
@@ -204,6 +209,7 @@ function Connections({ service, refresh }: { service: Service; refresh: () => Pr
           <span className={'tag ' + (entry.status==='verified'?'mint':'sand')}>{entry.status==='verified'?'Подтверждено':'Нужна сверка'}</span>
         </li>)}</ul> : <Empty>Операций записи пока нет.</Empty>)}
       </section>
+      <McpSettings/>
     </div>
   </>;
 }
