@@ -154,7 +154,7 @@ def check(base):
     assert wait_server(base)["connected"] is False
     assert request(base, "/api/scenarios") == []
     nodes = request(base, "/api/scenarios/nodes")
-    assert [item["type"] for item in nodes] == ["source", "program_each", "program_data", "program_write", "template", "variables", "agent", "condition", "switch", "transform", "stop", "photo", "approval", "export", "draft"], nodes
+    assert [item["type"] for item in nodes] == ["source", "program_each", "program_data", "program_audit", "program_write", "template", "variables", "agent", "condition", "switch", "transform", "stop", "photo", "approval", "export", "draft"], nodes
 
     source = request(base, "/api/drafts", "POST", {"kind": "dzen", "title": "Исходник", "body": {"content": "Дом учёных, парадные залы"}})
     before = request(base, "/api/drafts")

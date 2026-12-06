@@ -8,6 +8,7 @@ mod materials;
 mod mcp;
 mod photo_review;
 mod photos;
+mod program_audit;
 mod program_photos;
 mod program_reply;
 mod program_submission;

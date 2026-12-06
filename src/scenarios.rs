@@ -74,6 +74,7 @@ const KINDS: &[&str] = &[
     "source",
     "program_each",
     "program_data",
+    "program_audit",
     "program_write",
     "template",
     "variables",
@@ -537,6 +538,8 @@ pub struct RunOptions {
     pub from: Option<String>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub audit_query: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -808,6 +811,16 @@ impl Scenarios {
                                {"value":"sections","label":"Только маршруты и расписания"}]}]
             },
             {
+                "type": "program_audit", "title": "Устаревшие условия", "icon": "inbox",
+                "summary": "Проверяет видимые условия акций, бронирования и выездов на опубликованных страницах туров и экскурсий",
+                "config": [
+                    {"key":"url","label":"Ссылка на одну программу","type":"text","default":"",
+                     "hint":"Пустое поле проверяет опубликованные программы из карты сайта."},
+                    {"key":"phrases","label":"Фразы для поиска","type":"template","default":"","rows":4,
+                     "hint":"Одна фраза на строку. Достаточно совпадения с любой фразой. Оставьте поле пустым для автоматической проверки сроков."}
+                ]
+            },
+            {
                 "type": "program_write", "title": "Изменить программу в админке", "icon": "shield",
                 "summary": "Показывает точную карточку и запрашивает подтверждение перед записью",
                 "config": [
@@ -1000,12 +1013,20 @@ impl Scenarios {
                 .clone(),
             None => plan.start().id.clone(),
         };
+        let mut envelope = Envelope::default();
+        if plan.order.iter().any(|node| node.kind == "program_audit") {
+            let query = options.audit_query.trim();
+            if query.chars().count() > 300 {
+                return Err(Error::bad("Фраза для проверки должна быть не длиннее 300 символов"));
+            }
+            envelope.vars.insert("auditQuery".into(), query.to_owned());
+        }
         self.spawn(
             &scenario,
             plan,
             start,
             "manual",
-            Envelope::default(),
+            envelope,
             options.dry_run,
         )
         .await
@@ -2093,6 +2114,7 @@ fn validate_node(node: &Node) -> Result<()> {
                 ));
             }
         }
+        "program_audit" => crate::program_audit::validate_url(&text("url"))?,
         "template" => {
             if text("template").trim().is_empty() {
                 return Err(Error::bad(format!(
@@ -2403,6 +2425,7 @@ async fn engine(
 
         let limit = match node.kind.as_str() {
             "agent" => AGENT_TIMEOUT,
+            "program_audit" => Duration::from_secs(plan.limits.minutes * 60),
             "source" | "program_each" | "program_data" => CMS_STEP_TIMEOUT,
             _ => STEP_TIMEOUT,
         };
@@ -2414,6 +2437,20 @@ async fn engine(
             if node.kind == "program_write" {
                 // The admin API request and readback own their deadlines and record the resulting audit.
                 Ok(step.await)
+            } else if node.kind == "program_audit" {
+                let cancelled = async {
+                    while !handle.cancel.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                };
+                tokio::select! {
+                    outcome = tokio::time::timeout_at(deadline, step) => outcome,
+                    () = cancelled => {
+                        let _ = step_finish(&ctx, &run_id, seq, "skipped", &json!({}), None);
+                        status = "cancelled";
+                        break;
+                    }
+                }
             } else {
                 tokio::time::timeout_at(deadline.min(Instant::now() + limit), step).await
             }
@@ -2551,6 +2588,29 @@ async fn execute(
         "program_data" => {
             let prefetched = prefetch.details().await;
             read_program_details(ctx, envelope, ProgramDataScope::from_node(node), prefetched).await?;
+        }
+        "program_audit" => {
+            if dry {
+                envelope.text = "Холостой прогон проверки сроков".into();
+            } else {
+                let phrases = match node.config["phrases"].as_str() {
+                    Some(template) => render(template, &Fields(envelope)),
+                    None => envelope.vars.get("auditQuery").cloned().unwrap_or_default(),
+                };
+                let report = crate::program_audit::scan(
+                    node.config["url"].as_str().unwrap_or_default(),
+                    &phrases,
+                ).await?;
+                let directory = ctx.data.join("exports").join(run_id);
+                std::fs::create_dir_all(&directory).map_err(Error::internal)?;
+                let name = format!("audit-{}.csv", Uuid::new_v4());
+                std::fs::write(directory.join(&name), &report.csv).map_err(Error::internal)?;
+                envelope.files.push(json!({
+                    "name": name, "runId": run_id, "format": "csv", "size": report.csv.len()
+                }));
+                envelope.text = report.summary;
+                push_log(envelope, envelope.text.clone());
+            }
         }
         "program_write" => apply_program_write(ctx, envelope, dry).await?,
         "template" => template(&node.config, envelope)?,
@@ -3546,7 +3606,7 @@ fn export_program_csv(data: &Path, run_id: &str, filename: &str, columns: &Value
     Ok(())
 }
 
-fn csv_cell(value: &str) -> String {
+pub(crate) fn csv_cell(value: &str) -> String {
     let prefix = if value.trim_start().starts_with(['=', '+', '-', '@']) { "'" } else { "" };
     format!("\"{prefix}{}\"", value.replace('"', "\"\""))
 }
