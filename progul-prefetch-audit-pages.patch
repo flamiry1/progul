@@ -1,0 +1,339 @@
+From a99ca7d8f282fa872b7a67a36c18377a78db454f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 14:36:08 +0000
+Subject: [PATCH] =?UTF-8?q?=D0=A3=D1=81=D1=82=D0=B0=D1=80=D0=B5=D0=B2?=
+ =?UTF-8?q?=D1=88=D0=B8=D0=B5=20=D1=83=D1=81=D0=BB=D0=BE=D0=B2=D0=B8=D1=8F?=
+ =?UTF-8?q?:=20=D1=81=D1=82=D1=80=D0=B0=D0=BD=D0=B8=D1=86=D1=8B=20=D1=81?=
+ =?UTF-8?q?=D0=B0=D0=B9=D1=82=D0=B0=20=D1=87=D0=B8=D1=82=D0=B0=D1=8E=D1=82?=
+ =?UTF-8?q?=D1=81=D1=8F=20=D0=B7=D0=B0=D1=80=D0=B0=D0=BD=D0=B5=D0=B5,=20?=
+ =?UTF-8?q?=D0=B0=20=D0=BD=D0=B5=20=D0=BF=D0=BE=20=D0=BE=D0=B4=D0=BD=D0=BE?=
+ =?UTF-8?q?=D0=B9?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+В переборе программ страница проверялась строго после чтения карточки и
+строго по одной, поэтому весь прогон шёл со скоростью одной страницы сайта.
+Теперь фоновая задача чтения карточки сразу открывает и страницу по ссылке
+из админки (общий темп — не чаще раза в 210 мс), а нода проверки берёт уже
+готовый ответ. Если ссылка в ноде другая, страница открывается как раньше.
+
+В журнал пакетной загрузки добавлено время, чтобы видеть, сколько она заняла.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017HMTKeJkLQY16586GeyQ8x
+---
+ src/program_audit.rs | 67 +++++++++++++++++++++++++++++++++++++++++--
+ src/scenarios.rs     | 68 +++++++++++++++++++++++++++++++++-----------
+ 2 files changed, 115 insertions(+), 20 deletions(-)
+
+diff --git a/src/program_audit.rs b/src/program_audit.rs
+index 9487c92..3575ee7 100644
+--- a/src/program_audit.rs
++++ b/src/program_audit.rs
+@@ -6,7 +6,10 @@ use regex::Regex;
+ use reqwest::{Client, Url};
+ use scraper::{Html, Selector};
+ use serde_json::Value;
+-use tokio::{sync::Mutex, time::interval};
++use tokio::{
++    sync::Mutex,
++    time::{Instant, interval, sleep_until},
++};
+ 
+ use crate::error::{Error, Result};
+ 
+@@ -102,16 +105,57 @@ fn today() -> NaiveDate {
+         .date_naive()
+ }
+ 
++/// Страница, прочитанная заранее: «Перебор программ» открывает её параллельно с
++/// чтением следующих карточек, чтобы проверка не ждала сайт по одной странице.
++pub struct FetchedPage {
++    pub url: String,
++    pub html: Result<String>,
++}
++
++const PAGE_GAP: Duration = Duration::from_millis(210);
++
++/// Общий темп для всех страниц сайта: не больше пяти запросов в секунду.
++async fn pace_pages() {
++    static NEXT: Mutex<Option<Instant>> = Mutex::const_new(None);
++    let at = {
++        let mut next = NEXT.lock().await;
++        let now = Instant::now();
++        let at = next.map_or(now, |next| next.max(now));
++        *next = Some(at + PAGE_GAP);
++        at
++    };
++    sleep_until(at).await;
++}
++
++/// Читает страницу программы заранее. `None`, если это не ссылка на excurspb.ru:
++/// тогда ошибку получит сама проверка.
++pub async fn fetch_page(page: &str) -> Option<FetchedPage> {
++    let url = page_url(page)?;
++    pace_pages().await;
++    let html = match client() {
++        Ok(client) => fetch(client, url.clone()).await,
++        Err(error) => Err(error),
++    };
++    Some(FetchedPage { url: url.to_string(), html })
++}
++
+ /// Проверяет одну страницу программы. Её ссылку обычно даёт «Перебор программ»
+ /// через `{{ meta.siteUrl }}`, поэтому своего обхода каталога здесь нет.
+-pub async fn check_page(page: &str, phrases: &str) -> Result<PageAudit> {
++/// `prefetched` подходит, только если это та же страница.
++pub async fn check_page(page: &str, phrases: &str, prefetched: Option<FetchedPage>) -> Result<PageAudit> {
+     let url = page_url(page).ok_or_else(|| {
+         Error::bad(format!(
+             "Ссылка «{}» не ведёт на страницу excurspb.ru",
+             page.trim()
+         ))
+     })?;
+-    let html = fetch(client()?, url.clone()).await?;
++    let html = match prefetched.filter(|fetched| fetched.url == url.as_str()) {
++        Some(fetched) => fetched.html?,
++        None => {
++            pace_pages().await;
++            fetch(client()?, url.clone()).await?
++        }
++    };
+     let card = inspect(&html, &search_phrases(phrases), today())?
+         .ok_or_else(|| Error::bad("Страница не распознана как тур или экскурсия"))?;
+     Ok(PageAudit {
+@@ -558,6 +602,23 @@ mod tests {
+         NaiveDate::from_ymd_opt(year, month, day).unwrap()
+     }
+ 
++    #[tokio::test]
++    async fn prefetched_page_is_used_for_the_same_url_without_a_new_request() {
++        let html = r#"<script id="page_data">{"type":"excursion","id":7}</script>
++        <main><h1>Парк</h1><section id="section_description"><p>Кормим альпаки.</p></section></main>"#;
++        let fetched = |url: &str, html: Result<String>| FetchedPage { url: url.into(), html };
++        // Относительная ссылка из админки сводится к тому же адресу, что и у заранее прочитанной страницы.
++        let page = check_page("/walk/park/", "альпаки", Some(fetched("https://excurspb.ru/walk/park/", Ok(html.into()))))
++            .await
++            .unwrap();
++        assert_eq!(page.url, "https://excurspb.ru/walk/park/");
++        assert_eq!(page.hits[0].reason, "Совпадение по фразе");
++        // Ошибка заранее прочитанной страницы доходит до проверки, а не теряется.
++        let failed = check_page("/walk/park/", "", Some(fetched("https://excurspb.ru/walk/park/", Err(Error::bad("Сайт вернул HTTP 503")))))
++            .await;
++        assert!(failed.is_err_and(|error| error.1.contains("503")));
++    }
++
+     #[test]
+     fn distinguishes_booking_deadline_from_future_departures() {
+         let today = day(2026, 12, 6);
+diff --git a/src/scenarios.rs b/src/scenarios.rs
+index 8b0eb3f..6c7dbf8 100644
+--- a/src/scenarios.rs
++++ b/src/scenarios.rs
+@@ -329,14 +329,20 @@ impl ProgramDataScope {
+ struct PrefetchedProgram {
+     card: oneshot::Receiver<Result<Value>>,
+     details: Option<oneshot::Receiver<Result<Map<String, Value>>>>,
++    /// Страница программы на сайте для «Устаревших условий».
++    page: Option<oneshot::Receiver<crate::program_audit::FetchedPage>>,
+     task: JoinHandle<()>,
+ }
+ 
+ impl PrefetchedProgram {
+     /// `bulk` — карточка из пакетной выгрузки: тогда из админки читается только ссылка (если нужна).
+-    fn start(cms: Arc<Cms>, program: ProgramRef, scope: Option<ProgramDataScope>, site_url: bool, bulk: Option<Value>) -> Self {
++    fn start(
++        cms: Arc<Cms>, program: ProgramRef, scope: Option<ProgramDataScope>, site_url: bool,
++        bulk: Option<Value>, page: bool,
++    ) -> Self {
+         let (send_card, card) = oneshot::channel();
+         let (send_details, details) = oneshot::channel();
++        let (send_page, page_receiver) = oneshot::channel();
+         let task = tokio::spawn(async move {
+             let card = match bulk {
+                 Some(entity) => bulk_card(&cms, &program, entity, site_url).await,
+@@ -345,16 +351,26 @@ impl PrefetchedProgram {
+             let entity = scope
+                 .and_then(|_| card.as_ref().ok())
+                 .map(|card| card["entity"].clone());
+-            if send_card.send(card).is_ok()
+-                && let (Some(scope), Some(entity)) = (scope, entity)
+-            {
++            let url = page
++                .then(|| card.as_ref().ok().and_then(|card| card["siteUrl"].as_str()).map(str::to_owned))
++                .flatten();
++            if send_card.send(card).is_err() {
++                return;
++            }
++            if let (Some(scope), Some(entity)) = (scope, entity) {
+                 let result = scope.read(&cms, &program.kind, &entity).await;
+                 let _ = send_details.send(result);
+             }
++            if let Some(url) = url
++                && let Some(fetched) = crate::program_audit::fetch_page(&url).await
++            {
++                let _ = send_page.send(fetched);
++            }
+         });
+         Self {
+             card,
+             details: scope.map(|_| details),
++            page: page.then_some(page_receiver),
+             task,
+         }
+     }
+@@ -386,6 +402,8 @@ struct ProgramPrefetch {
+     site_url: bool,
+     /// Сценарию хватает полей пакетной выгрузки экскурсий.
+     bulk_fits: bool,
++    /// Страницу сайта читать заранее: каждая карточка идёт в «Устаревшие условия».
++    page: bool,
+     /// Экскурсии из пакетной выгрузки, которые ещё не дошли до перебора.
+     bulk: HashMap<u64, Value>,
+     /// С какого числа экскурсий включать пакет.
+@@ -410,6 +428,7 @@ impl ProgramPrefetch {
+             catalog: None,
+             site_url: eager_site_url(plan),
+             bulk_fits: bulk_fits(plan),
++            page: eager_site_url(plan) && plan.order.iter().any(|node| node.kind == "program_audit"),
+             bulk: HashMap::new(),
+             bulk_min: BULK_MIN_PROGRAMS,
+             queued: VecDeque::new(),
+@@ -441,7 +460,7 @@ impl ProgramPrefetch {
+         for program in upcoming {
+             let bulk = self.take_bulk(&program);
+             self.queued
+-                .push_back(PrefetchedProgram::start(cms.clone(), program, self.scope, self.site_url, bulk));
++                .push_back(PrefetchedProgram::start(cms.clone(), program, self.scope, self.site_url, bulk, self.page));
+         }
+         let mut job = self.queued.pop_front()
+             .ok_or_else(|| Error::internal("Очередь карточек пуста"))?;
+@@ -477,6 +496,7 @@ impl ProgramPrefetch {
+         let mut type_ids: Vec<u64> = wanted.iter().filter_map(|id| types.get(id).copied()).collect();
+         type_ids.sort_unstable();
+         type_ids.dedup();
++        let started = Instant::now();
+         let mut bulk = HashMap::new();
+         for type_id in &type_ids {
+             match cms.excursions_by_type(*type_id).await {
+@@ -494,12 +514,17 @@ impl ProgramPrefetch {
+             }
+         }
+         push_log(envelope, format!(
+-            "Пакетная загрузка: экскурсий — {} из {} за {} запр. Остальные карточки читаются по одной.",
+-            bulk.len(), pending.len(), type_ids.len()
++            "Пакетная загрузка: экскурсий — {} из {} за {} запр., {} с. Остальные карточки читаются по одной.",
++            bulk.len(), pending.len(), type_ids.len(), started.elapsed().as_secs()
+         ));
+         self.bulk = bulk;
+     }
+ 
++    /// Страница, которую фоновая задача уже открыла. Без неё проверка откроет страницу сама.
++    async fn page(&mut self) -> Option<crate::program_audit::FetchedPage> {
++        self.current.as_mut()?.page.take()?.await.ok()
++    }
++
+     async fn details(&mut self) -> Option<Result<Map<String, Value>>> {
+         let mut job = self.current.take()?;
+         Some(match job.details.take()?.await {
+@@ -2807,7 +2832,10 @@ async fn execute(
+             let prefetched = prefetch.details().await;
+             read_program_details(ctx, envelope, ProgramDataScope::from_node(node), prefetched).await?;
+         }
+-        "program_audit" => program_audit(ctx, run_id, node, envelope, dry).await?,
++        "program_audit" => {
++            let fetched = prefetch.page().await;
++            program_audit(ctx, run_id, node, envelope, dry, fetched).await?
++        }
+         "program_write" => apply_program_write(ctx, envelope, dry).await?,
+         "template" => template(&node.config, envelope)?,
+         "variables" => set_variables(&node.config, envelope)?,
+@@ -2945,7 +2973,10 @@ const AUDIT_FOUND: &str = "найдено";
+ const AUDIT_CLEAN: &str = "чисто";
+ const AUDIT_FAILED: &str = "ошибка";
+ 
+-async fn program_audit(ctx: &Ctx, run_id: &str, node: &Node, envelope: &mut Envelope, dry: bool) -> Result<()> {
++async fn program_audit(
++    ctx: &Ctx, run_id: &str, node: &Node, envelope: &mut Envelope, dry: bool,
++    fetched: Option<crate::program_audit::FetchedPage>,
++) -> Result<()> {
+     let phrases = render(node.config["phrases"].as_str().unwrap_or_default(), &Fields(envelope));
+     // Пустое поле в ноде — значит, берём фразу, которую ввели при запуске.
+     let phrases = if phrases.trim().is_empty() {
+@@ -2962,7 +2993,7 @@ async fn program_audit(ctx: &Ctx, run_id: &str, node: &Node, envelope: &mut Enve
+         } else {
+             url
+         };
+-        return audit_current_program(envelope, &url, &phrases, dry).await;
++        return audit_current_program(envelope, &url, &phrases, dry, fetched).await;
+     }
+     if dry {
+         envelope.text = "Холостой прогон проверки сроков".into();
+@@ -2983,7 +3014,10 @@ async fn program_audit(ctx: &Ctx, run_id: &str, node: &Node, envelope: &mut Enve
+ 
+ /// Проверка одной карточки внутри перебора. Ошибка страницы не обрывает весь
+ /// прогон: карточка получает статус «ошибка», а перебор идёт дальше.
+-async fn audit_current_program(envelope: &mut Envelope, url: &str, phrases: &str, dry: bool) -> Result<()> {
++async fn audit_current_program(
++    envelope: &mut Envelope, url: &str, phrases: &str, dry: bool,
++    fetched: Option<crate::program_audit::FetchedPage>,
++) -> Result<()> {
+     for key in AUDIT_VARS {
+         envelope.vars.remove(*key);
+     }
+@@ -2998,7 +3032,7 @@ async fn audit_current_program(envelope: &mut Envelope, url: &str, phrases: &str
+     let result = if url.is_empty() {
+         Err(Error::bad("У карточки нет ссылки на сайт — вероятно, она не опубликована"))
+     } else {
+-        crate::program_audit::check_page(url, phrases).await
++        crate::program_audit::check_page(url, phrases, fetched).await
+     };
+     match result {
+         Ok(page) => {
+@@ -4708,13 +4742,13 @@ mod tests {
+         };
+         envelope.vars.insert("auditReason".into(), "с прошлой карточки".into());
+         // Без ссылки на сайт карта сайта не читается: карточка получает статус «ошибка».
+-        audit_current_program(&mut envelope, "", "", false).await.unwrap();
++        audit_current_program(&mut envelope, "", "", false, None).await.unwrap();
+         assert_eq!(envelope.vars["auditStatus"], AUDIT_FAILED);
+         assert_eq!(envelope.vars["auditCount"], "0");
+         assert!(envelope.vars["auditError"].contains("нет ссылки"));
+         assert!(!envelope.vars.contains_key("auditReason"), "итог прошлой карточки не должен протекать");
+ 
+-        audit_current_program(&mut envelope, "https://example.com/x", "", false).await.unwrap();
++        audit_current_program(&mut envelope, "https://example.com/x", "", false, None).await.unwrap();
+         assert_eq!(envelope.vars["auditStatus"], AUDIT_FAILED);
+         assert!(envelope.vars["auditError"].contains("excurspb.ru"));
+         assert!(!envelope.vars.contains_key("auditReason"));
+@@ -4849,7 +4883,7 @@ mod tests {
+         pending.push_back(ProgramRef { kind: "excursion".into(), id: 777 });
+         let mut prefetch = ProgramPrefetch {
+             concurrency: 4, scope: None, catalog: None, site_url: false, bulk_fits: true,
+-            bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
++            page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
+         };
+         let mut envelope = Envelope::default();
+         prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
+@@ -4877,7 +4911,7 @@ mod tests {
+             let mut pending: VecDeque<ProgramRef> = (1..=12).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
+             let mut prefetch = ProgramPrefetch {
+                 concurrency, scope: None, catalog: None, site_url: true, bulk_fits: true,
+-                bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
++                page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
+             };
+             prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
+             while let Some(target) = pending.pop_front() {
+@@ -4898,7 +4932,7 @@ mod tests {
+         let types: HashMap<u64, u64> = (1..=3).map(|id| (id, 1)).collect();
+         let mut prefetch = ProgramPrefetch {
+             concurrency: 4, scope: None, catalog: None, site_url: false, bulk_fits: true,
+-            bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
++            page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
+         };
+         let mut envelope = Envelope::default();
+         prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
+-- 
+2.43.0
+

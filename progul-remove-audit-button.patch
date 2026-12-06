@@ -1,0 +1,321 @@
+From 44394456071e8a7348ce0881094246c61a2d5971 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 13:12:48 +0000
+Subject: [PATCH] =?UTF-8?q?=D0=A1=D1=86=D0=B5=D0=BD=D0=B0=D1=80=D0=B8?=
+ =?UTF-8?q?=D0=B8:=20=D1=83=D0=B1=D1=80=D0=B0=D1=82=D1=8C=20=D0=B7=D0=B0?=
+ =?UTF-8?q?=D1=85=D0=B0=D1=80=D0=B4=D0=BA=D0=BE=D0=B6=D0=B5=D0=BD=D0=BD?=
+ =?UTF-8?q?=D1=83=D1=8E=20=D0=BA=D0=BD=D0=BE=D0=BF=D0=BA=D1=83=20=C2=AB?=
+ =?UTF-8?q?=D0=A3=D1=81=D1=82=D0=B0=D1=80=D0=B5=D0=B2=D1=88=D0=B8=D0=B5=20?=
+ =?UTF-8?q?=D1=83=D1=81=D0=BB=D0=BE=D0=B2=D0=B8=D1=8F=C2=BB?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Готовые сценарии больше не вшиваются в список: они лежат в
+scenario-examples/ и подключаются через «Импорт JSON». Тест проверяет,
+что все примеры из папки проходят валидацию.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_017HMTKeJkLQY16586GeyQ8x
+---
+ scenario-examples/ustarevshie-usloviya.json | 144 ++++++++++++++++++++
+ scenario-graph-json.md                      |   2 +
+ src/scenarios.rs                            |  31 ++++-
+ web/src/Scenarios.tsx                       |  12 +-
+ web/src/audit-scenario.json                 |  32 -----
+ 5 files changed, 174 insertions(+), 47 deletions(-)
+ create mode 100644 scenario-examples/ustarevshie-usloviya.json
+ delete mode 100644 web/src/audit-scenario.json
+
+diff --git a/scenario-examples/ustarevshie-usloviya.json b/scenario-examples/ustarevshie-usloviya.json
+new file mode 100644
+index 0000000..ffd8315
+--- /dev/null
++++ b/scenario-examples/ustarevshie-usloviya.json
+@@ -0,0 +1,144 @@
++{
++  "name": "Устаревшие условия",
++  "graph": {
++    "nodes": [
++      {
++        "id": "start",
++        "type": "source",
++        "config": {
++          "from": "text",
++          "text": ""
++        },
++        "position": {
++          "x": 30,
++          "y": 160
++        }
++      },
++      {
++        "id": "programs",
++        "type": "program_each",
++        "title": "Все программы",
++        "config": {
++          "selection": "catalog",
++          "kind": "all",
++          "concurrency": "8"
++        },
++        "position": {
++          "x": 300,
++          "y": 160
++        }
++      },
++      {
++        "id": "published",
++        "type": "condition",
++        "title": "Опубликована?",
++        "config": {
++          "field": "program.isActive",
++          "op": "yes"
++        },
++        "position": {
++          "x": 570,
++          "y": 160
++        }
++      },
++      {
++        "id": "audit",
++        "type": "program_audit",
++        "config": {
++          "url": "{{ meta.siteUrl }}",
++          "phrases": ""
++        },
++        "position": {
++          "x": 840,
++          "y": 160
++        }
++      },
++      {
++        "id": "result",
++        "type": "switch",
++        "title": "Что нашли",
++        "config": {
++          "value": "{{ vars.auditStatus }}",
++          "mode": "equals",
++          "cases": [
++            "найдено",
++            "ошибка"
++          ]
++        },
++        "position": {
++          "x": 1110,
++          "y": 160
++        }
++      },
++      {
++        "id": "found",
++        "type": "export",
++        "title": "CSV: устаревшие условия",
++        "config": {
++          "format": "csv",
++          "filename": "Устаревшие условия",
++          "csvColumns": {
++            "Ссылка": "{{ vars.auditUrl }}",
++            "Причина": "{{ vars.auditReason }}",
++            "Срок": "{{ vars.auditEnd }}",
++            "Фрагмент": "{{ vars.auditQuote }}"
++          }
++        },
++        "position": {
++          "x": 1380,
++          "y": 60
++        }
++      },
++      {
++        "id": "failed",
++        "type": "export",
++        "title": "CSV: не проверены",
++        "config": {
++          "format": "csv",
++          "filename": "Не проверены",
++          "csvColumns": {
++            "Ссылка": "{{ vars.auditUrl }}",
++            "Ошибка": "{{ vars.auditError }}"
++          }
++        },
++        "position": {
++          "x": 1380,
++          "y": 260
++        }
++      }
++    ],
++    "edges": [
++      {
++        "from": "start",
++        "to": "programs"
++      },
++      {
++        "from": "programs",
++        "to": "published"
++      },
++      {
++        "from": "published",
++        "to": "audit",
++        "port": "true"
++      },
++      {
++        "from": "audit",
++        "to": "result"
++      },
++      {
++        "from": "result",
++        "to": "found",
++        "port": "case1"
++      },
++      {
++        "from": "result",
++        "to": "failed",
++        "port": "case2"
++      }
++    ],
++    "limits": {
++      "steps": 40,
++      "minutes": 120
++    }
++  }
++}
+diff --git a/scenario-graph-json.md b/scenario-graph-json.md
+index a315b8b..5d8c253 100644
+--- a/scenario-graph-json.md
++++ b/scenario-graph-json.md
+@@ -45,6 +45,8 @@
+ | `photo` | `source` — `commons` или `local` (Pexels и Unsplash больше не используются: такие сценарии не пройдут проверку); `platform` — `site` или `dzen`; `query` — шаблон поиска для Commons; `limit` — от 1 до 12. |
+ | `export` | `format` — `md`, `html`, `docx` или `csv`; `filename` — шаблон имени без расширения. В CSV по умолчанию есть тип, ID, название и цена от. Необязательный `csvColumns` задаёт дополнительные колонки в виде объекта «название → шаблон». Для общего CSV укажите одинаковые имена файлов и набор колонок во всех ветках. |
+ 
++Готовые сценарии лежат в папке `scenario-examples/` и подключаются кнопкой «Импорт JSON». Каждый файл — объект `{"name": ..., "graph": ...}`; тест `scenario_examples_import_and_pass_validation` проверяет, что все они проходят валидацию.
++
+ `GET /api/scenarios/nodes` возвращает актуальные настройки редактора, включая доступные поля и операторы условий.
+ 
+ Если сразу после перебора стоит `program_data`, Прогул также загружает фото, маршруты или расписания нескольких карточек параллельно. Условия, экспорт и запись выполняются в порядке обхода. При ожидании подтверждения результаты чтения следующих карточек хранятся до минуты. После этого Прогул загрузит их заново.
+diff --git a/src/scenarios.rs b/src/scenarios.rs
+index 430260e..fcdd3a4 100644
+--- a/src/scenarios.rs
++++ b/src/scenarios.rs
+@@ -4405,15 +4405,34 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn audit_preset_is_a_valid_chain_over_program_each() {
+-        let preset: Graph = serde_json::from_str(include_str!("../web/src/audit-scenario.json")).unwrap();
+-        let plan = plan(&preset).unwrap();
+-        let kinds: Vec<_> = plan.order.iter().map(|node| node.kind.as_str()).collect();
++    fn scenario_examples_import_and_pass_validation() {
++        // Готовые сценарии для «Импорт JSON» лежат в scenario-examples/: следим, чтобы не протухали.
++        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scenario-examples");
++        let mut checked = 0;
++        for entry in std::fs::read_dir(&folder).unwrap() {
++            let path = entry.unwrap().path();
++            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
++                continue;
++            }
++            let data: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
++            assert!(data["name"].as_str().is_some_and(|name| !name.trim().is_empty()), "{}", path.display());
++            let graph = checked_graph(&data["graph"]).unwrap_or_else(|error| panic!("{}: {}", path.display(), error.1));
++            plan(&graph).unwrap_or_else(|error| panic!("{}: {}", path.display(), error.1));
++            checked += 1;
++        }
++        assert!(checked > 0);
++    }
++
++    #[test]
++    fn audit_example_runs_over_program_each_and_prefetches_site_url() {
++        let data: Value = serde_json::from_str(include_str!("../scenario-examples/ustarevshie-usloviya.json")).unwrap();
++        let example: Graph = serde_json::from_value(data["graph"].clone()).unwrap();
++        let kinds: Vec<_> = plan(&example).unwrap().order.iter().map(|node| node.kind.clone()).collect();
+         assert_eq!(kinds, ["source", "program_each", "condition", "program_audit", "switch", "export", "export"]);
+         // Ссылка карточки нужна проверке, даже если её не вписали в шаблон явно.
+-        let mut bare = preset.clone();
++        let mut bare = example.clone();
+         bare.nodes.iter_mut().find(|node| node.kind == "program_audit").unwrap().config = json!({});
+-        assert!(ProgramPrefetch::new(&super::plan(&bare).unwrap()).site_url);
++        assert!(ProgramPrefetch::new(&plan(&bare).unwrap()).site_url);
+     }
+ 
+     #[test]
+diff --git a/web/src/Scenarios.tsx b/web/src/Scenarios.tsx
+index 439c311..0ffcfda 100644
+--- a/web/src/Scenarios.tsx
++++ b/web/src/Scenarios.tsx
+@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
+ import { AlertTriangle, Plus, Upload, Workflow } from 'lucide-react';
+ import { api, message } from './api';
+ import { Empty, Notice } from './components';
+-import auditScenario from './audit-scenario.json';
+ import { defaultLimits, nextRunLabel, readScenarioGraph, runLabel, stepsLabel, type Scenario, type ScenarioSummary } from './scenarioModel';
+ 
+ export function ScenarioList({ open }: { open: (id: string) => void }) {
+@@ -29,17 +28,15 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
+     };
+   }, []);
+ 
+-  async function create(file?: File, audit = false) {
++  async function create(file?: File) {
+     setBusy(true);
+     setError('');
+     try {
+       const imported = file ? await readScenarioGraph(file) : undefined;
+-      const name = audit ? 'Устаревшие условия' : imported?.name || file?.name.replace(/\.json$/i,'') || 'Новый сценарий';
++      const name = imported?.name || file?.name.replace(/\.json$/i,'') || 'Новый сценарий';
+       const scenario = await api<Scenario>('/scenarios', 'POST', {
+         name: [...name].slice(0,120).join(''),
+-        // Проверка идёт по каталогу админки через «Перебор программ», итог — CSV-файлы.
+-        graph: audit ? structuredClone(auditScenario)
+-          : imported?.graph ?? { nodes: [], edges: [], limits: defaultLimits },
++        graph: imported?.graph ?? { nodes: [], edges: [], limits: defaultLimits },
+       });
+       open(scenario.id);
+     } catch (failure) {
+@@ -67,9 +64,6 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
+                 if (file) void create(file);
+               }}/>
+           </label>
+-          <button className="button" disabled={busy || loading} onClick={() => void create(undefined, true)}>
+-            <Plus size={17} />Устаревшие условия
+-          </button>
+           <button className="button primary" disabled={busy || loading} onClick={() => void create()}>
+             <Plus size={17} />Новый сценарий
+           </button>
+diff --git a/web/src/audit-scenario.json b/web/src/audit-scenario.json
+deleted file mode 100644
+index 1887349..0000000
+--- a/web/src/audit-scenario.json
++++ /dev/null
+@@ -1,32 +0,0 @@
+-{
+-  "nodes": [
+-    { "id": "start", "type": "source", "config": { "from": "text", "text": "" }, "position": { "x": 30, "y": 160 } },
+-    { "id": "programs", "type": "program_each", "title": "Все программы",
+-      "config": { "selection": "catalog", "kind": "all", "concurrency": "8" }, "position": { "x": 300, "y": 160 } },
+-    { "id": "published", "type": "condition", "title": "Опубликована?",
+-      "config": { "field": "program.isActive", "op": "yes" }, "position": { "x": 570, "y": 160 } },
+-    { "id": "audit", "type": "program_audit",
+-      "config": { "url": "{{ meta.siteUrl }}", "phrases": "" }, "position": { "x": 840, "y": 160 } },
+-    { "id": "result", "type": "switch", "title": "Что нашли",
+-      "config": { "value": "{{ vars.auditStatus }}", "mode": "equals", "cases": ["найдено", "ошибка"] },
+-      "position": { "x": 1110, "y": 160 } },
+-    { "id": "found", "type": "export", "title": "CSV: устаревшие условия",
+-      "config": { "format": "csv", "filename": "Устаревшие условия",
+-        "csvColumns": { "Ссылка": "{{ vars.auditUrl }}", "Причина": "{{ vars.auditReason }}",
+-          "Срок": "{{ vars.auditEnd }}", "Фрагмент": "{{ vars.auditQuote }}" } },
+-      "position": { "x": 1380, "y": 60 } },
+-    { "id": "failed", "type": "export", "title": "CSV: не проверены",
+-      "config": { "format": "csv", "filename": "Не проверены",
+-        "csvColumns": { "Ссылка": "{{ vars.auditUrl }}", "Ошибка": "{{ vars.auditError }}" } },
+-      "position": { "x": 1380, "y": 260 } }
+-  ],
+-  "edges": [
+-    { "from": "start", "to": "programs" },
+-    { "from": "programs", "to": "published" },
+-    { "from": "published", "to": "audit", "port": "true" },
+-    { "from": "audit", "to": "result" },
+-    { "from": "result", "to": "found", "port": "case1" },
+-    { "from": "result", "to": "failed", "port": "case2" }
+-  ],
+-  "limits": { "steps": 40, "minutes": 120 }
+-}
+-- 
+2.43.0
+
