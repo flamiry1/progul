@@ -125,6 +125,9 @@ export type ScenarioFlowNode = Node<ScenarioNodeData, 'scenario'>;
 
 export const defaultLimits: Limits = { steps: 40, minutes: 30 };
 
+/** Переменные, которые «Устаревшие условия» кладут в конверт текущей программы. */
+export const AUDIT_VARS = ['auditStatus', 'auditCount', 'auditReason', 'auditEnd', 'auditQuote', 'auditUrl', 'auditError'];
+
 export function specOf(specs: NodeSpec[], kind: string) {
   return specs.find((spec) => spec.type === kind);
 }

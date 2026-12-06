@@ -1,0 +1,127 @@
+{
+  "name": "Устаревшие условия",
+  "graph": {
+    "nodes": [
+      {
+        "id": "start",
+        "type": "source",
+        "config": {
+          "from": "text",
+          "text": ""
+        },
+        "position": {
+          "x": 30,
+          "y": 160
+        }
+      },
+      {
+        "id": "programs",
+        "type": "program_each",
+        "title": "Все программы",
+        "config": {
+          "selection": "catalog",
+          "kind": "all",
+          "concurrency": "8",
+          "published": "active"
+        },
+        "position": {
+          "x": 300,
+          "y": 160
+        }
+      },
+      {
+        "id": "audit",
+        "type": "program_audit",
+        "config": {
+          "url": "{{ meta.siteUrl }}",
+          "phrases": ""
+        },
+        "position": {
+          "x": 570,
+          "y": 160
+        }
+      },
+      {
+        "id": "result",
+        "type": "switch",
+        "title": "Что нашли",
+        "config": {
+          "value": "{{ vars.auditStatus }}",
+          "mode": "equals",
+          "cases": [
+            "найдено",
+            "ошибка"
+          ]
+        },
+        "position": {
+          "x": 840,
+          "y": 160
+        }
+      },
+      {
+        "id": "found",
+        "type": "export",
+        "title": "CSV: устаревшие условия",
+        "config": {
+          "format": "csv",
+          "filename": "Устаревшие условия",
+          "csvColumns": {
+            "Ссылка": "{{ vars.auditUrl }}",
+            "Причина": "{{ vars.auditReason }}",
+            "Срок": "{{ vars.auditEnd }}",
+            "Фрагмент": "{{ vars.auditQuote }}"
+          }
+        },
+        "position": {
+          "x": 1110,
+          "y": 60
+        }
+      },
+      {
+        "id": "failed",
+        "type": "export",
+        "title": "CSV: не проверены",
+        "config": {
+          "format": "csv",
+          "filename": "Не проверены",
+          "csvColumns": {
+            "Ссылка": "{{ vars.auditUrl }}",
+            "Ошибка": "{{ vars.auditError }}"
+          }
+        },
+        "position": {
+          "x": 1110,
+          "y": 260
+        }
+      }
+    ],
+    "edges": [
+      {
+        "from": "start",
+        "to": "programs"
+      },
+      {
+        "from": "programs",
+        "to": "audit"
+      },
+      {
+        "from": "audit",
+        "to": "result"
+      },
+      {
+        "from": "result",
+        "to": "found",
+        "port": "case1"
+      },
+      {
+        "from": "result",
+        "to": "failed",
+        "port": "case2"
+      }
+    ],
+    "limits": {
+      "steps": 40,
+      "minutes": 120
+    }
+  }
+}

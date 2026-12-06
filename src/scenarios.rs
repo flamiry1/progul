@@ -257,7 +257,47 @@ struct ProgramRef {
     id: u64,
 }
 
-type ProgramCatalog = Vec<(String, ProgramRef)>;
+/// Строка списка админки: этого хватает, чтобы отобрать карточки до чтения каждой.
+#[derive(Clone)]
+struct CatalogEntry {
+    name: String,
+    target: ProgramRef,
+    /// `None`, если в списке нет признака публикации.
+    active: Option<bool>,
+    /// `excursionTypeId` экскурсии: по нему работает пакетная загрузка.
+    type_id: Option<u64>,
+}
+
+type ProgramCatalog = Vec<CatalogEntry>;
+
+fn catalog_entry(kind: &str, row: &Value) -> Option<CatalogEntry> {
+    let name = row["name"].as_str()?;
+    let id = crate::cms::id_value(&row["id"])?;
+    // Архивная карточка не опубликована, даже если флаг активности остался.
+    let active = match (list_flag(&row["isActive"]), list_flag(&row["isArchive"])) {
+        (_, Some(true)) => Some(false),
+        (active, _) => active,
+    };
+    Some(CatalogEntry {
+        name: name.to_owned(),
+        target: ProgramRef { kind: kind.into(), id },
+        active,
+        type_id: crate::cms::id_value(&row["excursionTypeId"]),
+    })
+}
+
+fn list_flag(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => number.as_u64().map(|number| number != 0),
+        Value::String(text) => match text.trim() {
+            "1" | "true" | "Y" => Some(true),
+            "0" | "false" | "N" | "" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct ProgramBatch {
@@ -289,28 +329,48 @@ impl ProgramDataScope {
 struct PrefetchedProgram {
     card: oneshot::Receiver<Result<Value>>,
     details: Option<oneshot::Receiver<Result<Map<String, Value>>>>,
+    /// Страница программы на сайте для «Устаревших условий».
+    page: Option<oneshot::Receiver<crate::program_audit::FetchedPage>>,
     task: JoinHandle<()>,
 }
 
 impl PrefetchedProgram {
-    fn start(cms: Arc<Cms>, program: ProgramRef, scope: Option<ProgramDataScope>, site_url: bool) -> Self {
+    /// `bulk` — карточка из пакетной выгрузки: тогда из админки читается только ссылка (если нужна).
+    fn start(
+        cms: Arc<Cms>, program: ProgramRef, scope: Option<ProgramDataScope>, site_url: bool,
+        bulk: Option<Value>, page: bool,
+    ) -> Self {
         let (send_card, card) = oneshot::channel();
         let (send_details, details) = oneshot::channel();
+        let (send_page, page_receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let card = cms.scenario_program(&program.kind, program.id, site_url).await;
+            let card = match bulk {
+                Some(entity) => bulk_card(&cms, &program, entity, site_url).await,
+                None => cms.scenario_program(&program.kind, program.id, site_url).await,
+            };
             let entity = scope
                 .and_then(|_| card.as_ref().ok())
                 .map(|card| card["entity"].clone());
-            if send_card.send(card).is_ok()
-                && let (Some(scope), Some(entity)) = (scope, entity)
-            {
+            let url = page
+                .then(|| card.as_ref().ok().and_then(|card| card["siteUrl"].as_str()).map(str::to_owned))
+                .flatten();
+            if send_card.send(card).is_err() {
+                return;
+            }
+            if let (Some(scope), Some(entity)) = (scope, entity) {
                 let result = scope.read(&cms, &program.kind, &entity).await;
                 let _ = send_details.send(result);
+            }
+            if let Some(url) = url
+                && let Some(fetched) = crate::program_audit::fetch_page(&url).await
+            {
+                let _ = send_page.send(fetched);
             }
         });
         Self {
             card,
             details: scope.map(|_| details),
+            page: page.then_some(page_receiver),
             task,
         }
     }
@@ -322,12 +382,32 @@ impl Drop for PrefetchedProgram {
     }
 }
 
+/// Карточка из пакетной выгрузки в том же виде, что и `Cms::scenario_program`.
+async fn bulk_card(cms: &Cms, program: &ProgramRef, entity: Value, site_url: bool) -> Result<Value> {
+    let site_url = if site_url {
+        cms.program_site_url(&program.kind, program.id).await?
+    } else {
+        Value::Null
+    };
+    Ok(json!({"entity": entity, "siteUrl": site_url}))
+}
+
 /// Read ahead while applying results through the normal, ordered scenario steps.
 struct ProgramPrefetch {
     concurrency: usize,
     scope: Option<ProgramDataScope>,
     catalog: Option<ProgramCatalog>,
+    /// Ссылку на сайт читать вместе с карточкой. Иначе её запрашивает только та
+    /// нода, которой она нужна (`ensure_site_url`).
     site_url: bool,
+    /// Сценарию хватает полей пакетной выгрузки экскурсий.
+    bulk_fits: bool,
+    /// Страницу сайта читать заранее: каждая карточка идёт в «Устаревшие условия».
+    page: bool,
+    /// Экскурсии из пакетной выгрузки, которые ещё не дошли до перебора.
+    bulk: HashMap<u64, Value>,
+    /// С какого числа экскурсий включать пакет.
+    bulk_min: usize,
     queued: VecDeque<PrefetchedProgram>,
     current: Option<PrefetchedProgram>,
 }
@@ -346,7 +426,11 @@ impl ProgramPrefetch {
             concurrency,
             scope,
             catalog: None,
-            site_url: plan.order.iter().any(|node| uses_site_url(&node.config)),
+            site_url: eager_site_url(plan),
+            bulk_fits: bulk_fits(plan),
+            page: eager_site_url(plan) && plan.order.iter().any(|node| node.kind == "program_audit"),
+            bulk: HashMap::new(),
+            bulk_min: BULK_MIN_PROGRAMS,
             queued: VecDeque::new(),
             current: None,
         }
@@ -360,23 +444,85 @@ impl ProgramPrefetch {
     ) -> Result<Value> {
         self.current = None;
         if self.concurrency == 1 {
-            return cms.scenario_program(&target.kind, target.id, self.site_url).await;
+            return match self.take_bulk(target) {
+                Some(entity) => bulk_card(cms, target, entity, self.site_url).await,
+                None => cms.scenario_program(&target.kind, target.id, self.site_url).await,
+            };
         }
         let queued = self.queued.len();
         // The queue is the already scheduled prefix of the remaining programs.
-        for program in std::iter::once(target)
+        let upcoming: Vec<ProgramRef> = std::iter::once(target)
             .chain(pending)
             .skip(queued)
             .take(self.concurrency - queued)
-        {
+            .cloned()
+            .collect();
+        for program in upcoming {
+            let bulk = self.take_bulk(&program);
             self.queued
-                .push_back(PrefetchedProgram::start(cms.clone(), program.clone(), self.scope, self.site_url));
+                .push_back(PrefetchedProgram::start(cms.clone(), program, self.scope, self.site_url, bulk, self.page));
         }
         let mut job = self.queued.pop_front()
             .ok_or_else(|| Error::internal("Очередь карточек пуста"))?;
         let data = (&mut job.card).await.map_err(Error::internal)??;
         self.current = Some(job);
         Ok(data)
+    }
+
+    fn take_bulk(&mut self, program: &ProgramRef) -> Option<Value> {
+        (program.kind == "excursion").then(|| self.bulk.remove(&program.id)).flatten()
+    }
+
+    /// Загружает экскурсии перебора пакетом по типам, если сценарию хватает этих полей
+    /// и экскурсий достаточно много. Любая ошибка — откат к чтению по одной карточке.
+    async fn load_bulk(
+        &mut self,
+        cms: &Arc<Cms>,
+        pending: &VecDeque<ProgramRef>,
+        types: &HashMap<u64, u64>,
+        envelope: &mut Envelope,
+    ) {
+        self.bulk.clear();
+        if !self.bulk_fits {
+            return;
+        }
+        let wanted: HashSet<u64> = pending.iter()
+            .filter(|program| program.kind == "excursion" && types.contains_key(&program.id))
+            .map(|program| program.id)
+            .collect();
+        if wanted.len() < self.bulk_min {
+            return;
+        }
+        let mut type_ids: Vec<u64> = wanted.iter().filter_map(|id| types.get(id).copied()).collect();
+        type_ids.sort_unstable();
+        type_ids.dedup();
+        let started = Instant::now();
+        let mut bulk = HashMap::new();
+        for type_id in &type_ids {
+            match cms.excursions_by_type(*type_id).await {
+                Ok(rows) => {
+                    for row in rows {
+                        if let Some(id) = crate::cms::id_value(&row["id"]).filter(|id| wanted.contains(id)) {
+                            bulk.insert(id, row);
+                        }
+                    }
+                }
+                Err(error) => {
+                    push_log(envelope, format!("Пакетная загрузка экскурсий не удалась ({}) — читаю карточки по одной", error.1));
+                    return;
+                }
+            }
+        }
+        push_log(envelope, format!(
+            "Пакетная загрузка: экскурсий — {} из {} за {} запр., {} с. Остальные карточки читаются по одной.",
+            bulk.len(), pending.len(), type_ids.len(), started.elapsed().as_secs()
+        ));
+        self.bulk = bulk;
+    }
+
+    /// Страница, которую фоновая задача уже открыла. Без неё проверка откроет страницу сама.
+    async fn page(&mut self) -> Option<crate::program_audit::FetchedPage> {
+        self.current.as_mut()?.page.take()?.await.ok()
     }
 
     async fn details(&mut self) -> Option<Result<Map<String, Value>>> {
@@ -491,35 +637,121 @@ impl Plan {
     }
 }
 
-fn uses_site_url(value: &Value) -> bool {
+/// Все пути подстановок `{{ … }}` в настройках ноды.
+fn template_paths(value: &Value, out: &mut Vec<String>) {
     match value {
-        Value::Object(map) => map.values().any(uses_site_url),
-        Value::Array(items) => items.iter().any(uses_site_url),
+        Value::Object(map) => map.values().for_each(|value| template_paths(value, out)),
+        Value::Array(items) => items.iter().for_each(|value| template_paths(value, out)),
         Value::String(template) => {
             let mut rest = template.as_str();
             while let Some((_, after)) = rest.split_once("{{") {
                 let Some((path, tail)) = after.split_once("}}") else { break };
-                let mut parts = path.trim().split('.').filter(|part| !part.is_empty());
-                let reads_meta = |key| matches!(key, None | Some("siteUrl"));
-                let needs_url = match parts.next() {
-                    None => true, // An empty path renders the entire envelope.
-                    Some("meta") => reads_meta(parts.next()),
-                    Some("outputs") => match (parts.next(), parts.next()) {
-                        (_, None) => true, // All outputs, or the entire output of one node.
-                        (_, Some("meta")) => reads_meta(parts.next()),
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                if needs_url {
-                    return true;
-                }
+                out.push(path.trim().to_owned());
                 rest = tail;
             }
-            false
         }
-        _ => false,
+        _ => {}
     }
+}
+
+/// Когда нужна ссылка карточки на сайте.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SiteUrlNeed {
+    No,
+    /// Нода читает `meta` текущей карточки: ссылку можно запросить прямо перед ней.
+    Current,
+    /// Читаются выходы прошлых нод или весь конверт: ссылка нужна сразу при загрузке карточки.
+    Eager,
+}
+
+fn site_url_need(value: &Value) -> SiteUrlNeed {
+    let mut paths = Vec::new();
+    template_paths(value, &mut paths);
+    let reads_meta = |key: Option<&str>| matches!(key, None | Some("siteUrl"));
+    paths.iter().map(|path| {
+        let mut parts = path.split('.').filter(|part| !part.is_empty());
+        match parts.next() {
+            None => SiteUrlNeed::Eager, // An empty path renders the entire envelope.
+            Some("meta") if reads_meta(parts.next()) => SiteUrlNeed::Current,
+            Some("outputs") => match (parts.next(), parts.next()) {
+                (_, None) => SiteUrlNeed::Eager, // All outputs, or the entire output of one node.
+                (_, Some("meta")) if reads_meta(parts.next()) => SiteUrlNeed::Eager,
+                _ => SiteUrlNeed::No,
+            },
+            _ => SiteUrlNeed::No,
+        }
+    }).max().unwrap_or(SiteUrlNeed::No)
+}
+
+fn node_site_url_need(node: &Node) -> SiteUrlNeed {
+    let need = site_url_need(&node.config);
+    // «Устаревшие условия» проверяют страницу карточки, даже если ссылку не вписали явно.
+    if node.kind == "program_audit" { need.max(SiteUrlNeed::Current) } else { need }
+}
+
+/// Читать ли ссылку на сайт вместе с карточкой, параллельно. Да, если её читают
+/// выходы прошлых нод, или если нода с ссылкой идёт сразу после перебора без
+/// развилок: тогда она понадобится каждой карточке. Если перед ней стоит
+/// «Условие» или «Развилка», ссылку запрашивают только для прошедших карточек.
+fn eager_site_url(plan: &Plan) -> bool {
+    if plan.order.iter().any(|node| node_site_url_need(node) == SiteUrlNeed::Eager) {
+        return true;
+    }
+    let Some(each) = plan.order.iter().find(|node| node.kind == "program_each") else {
+        // Одна карточка из источника: читать сразу, если ссылка вообще нужна.
+        return plan.order.iter().any(|node| node_site_url_need(node) != SiteUrlNeed::No);
+    };
+    let mut current = plan.next(&each.id, None);
+    while let Some(node) = current {
+        if matches!(node.kind.as_str(), "condition" | "switch") {
+            return false;
+        }
+        if node_site_url_need(node) != SiteUrlNeed::No {
+            return true;
+        }
+        current = plan.next(&node.id, None);
+    }
+    false
+}
+
+#[cfg(test)]
+fn uses_site_url(value: &Value) -> bool {
+    site_url_need(value) != SiteUrlNeed::No
+}
+
+/// Поля карточки экскурсии, которых нет в пакетной выгрузке по типу.
+const BULK_MISSING: &[&str] = &[
+    "page", "pagesAdditional", "photos", "routes", "excursionType", "typesRelation", "typesRelationId",
+];
+/// Меньше этого числа экскурсий пакет не окупается: он тянет все карточки типа целиком.
+const BULK_MIN_PROGRAMS: usize = 40;
+
+/// Хватает ли сценарию полей из пакетной выгрузки экскурсий. Запись, фото из
+/// «Данных программы» и обращения к полной карточке читают каждую карточку отдельно.
+fn bulk_fits(plan: &Plan) -> bool {
+    let full_card = |path: &str| {
+        let parts: Vec<_> = path.split('.').filter(|part| !part.is_empty()).collect();
+        let card = match parts.as_slice() {
+            [] | ["outputs"] | ["outputs", _] => return true,
+            ["outputs", _, rest @ ..] => rest,
+            rest => rest,
+        };
+        match card {
+            ["program"] => true,
+            ["program", field, ..] => BULK_MISSING.contains(field),
+            _ => false,
+        }
+    };
+    plan.order.iter().all(|node| {
+        let mut paths = Vec::new();
+        template_paths(&node.config, &mut paths);
+        let custom = (node.kind == "condition" && node.config["field"] == "custom")
+            .then(|| node.config["path"].as_str().unwrap_or_default());
+        node.kind != "program_write"
+            && !(node.kind == "program_data" && node.config["scope"] != "sections")
+            && !paths.iter().any(|path| full_card(path))
+            && !custom.is_some_and(full_card)
+    })
 }
 
 #[derive(Deserialize)]
@@ -789,6 +1021,9 @@ impl Scenarios {
                 "config": [
                     {"key":"selection","label":"Какие карточки","type":"select","default":"names",
                      "options":[{"value":"names","label":"По названиям"},{"value":"catalog","label":"Весь каталог"}]},
+                    {"key":"published","label":"Публикация","type":"select","default":"active","when":{"selection":"catalog"},
+                     "options":[{"value":"active","label":"Только опубликованные"},{"value":"all","label":"Все, включая снятые и архив"}],
+                     "hint":"Снятые с публикации отсеиваются по списку админки, до чтения карточек."},
                     {"key": "kind", "label": "Тип программы", "type": "select", "default": "all",
                      "options": [{"value": "all", "label": "Экскурсии и туры"},
                                  {"value": "excursion", "label": "Экскурсии"},
@@ -812,10 +1047,10 @@ impl Scenarios {
             },
             {
                 "type": "program_audit", "title": "Устаревшие условия", "icon": "inbox",
-                "summary": "Проверяет видимые условия акций, бронирования и выездов на опубликованных страницах туров и экскурсий",
+                "summary": "Ищет истёкшие акции, сроки бронирования и прошедшие даты выездов на странице программы. После «Перебора программ» проверяет текущую карточку и кладёт итог в {{ vars.auditStatus }}: найдено, чисто или ошибка.",
                 "config": [
-                    {"key":"url","label":"Ссылка на одну программу","type":"text","default":"",
-                     "hint":"Пустое поле проверяет опубликованные программы из карты сайта."},
+                    {"key":"url","label":"Ссылка на программу","type":"template","rows":1,"default":"{{ meta.siteUrl }}",
+                     "hint":"После «Перебора программ» — ссылка текущей карточки. Без перебора пустая ссылка проверит все программы из карты сайта и сразу соберёт CSV."},
                     {"key":"phrases","label":"Фразы для поиска","type":"template","default":"","rows":4,
                      "hint":"Одна фраза на строку. Достаточно совпадения с любой фразой. Оставьте поле пустым для автоматической проверки сроков."}
                 ]
@@ -2114,7 +2349,12 @@ fn validate_node(node: &Node) -> Result<()> {
                 ));
             }
         }
-        "program_audit" => crate::program_audit::validate_url(&text("url"))?,
+        "program_audit" => {
+            let url = text("url");
+            if !url.contains("{{") {
+                crate::program_audit::validate_url(&url)?;
+            }
+        }
         "template" => {
             if text("template").trim().is_empty() {
                 return Err(Error::bad(format!(
@@ -2582,6 +2822,9 @@ async fn execute(
     dry: bool,
     prefetch: &mut ProgramPrefetch,
 ) -> Result<Option<&'static str>> {
+    if node_site_url_need(node) != SiteUrlNeed::No {
+        ensure_site_url(ctx, envelope).await?;
+    }
     match node.kind.as_str() {
         "source" => source(ctx, &node.config, envelope, prefetch).await?,
         "program_each" => each_program(ctx, node, envelope, dry, prefetch).await?,
@@ -2590,27 +2833,8 @@ async fn execute(
             read_program_details(ctx, envelope, ProgramDataScope::from_node(node), prefetched).await?;
         }
         "program_audit" => {
-            if dry {
-                envelope.text = "Холостой прогон проверки сроков".into();
-            } else {
-                let phrases = match node.config["phrases"].as_str() {
-                    Some(template) => render(template, &Fields(envelope)),
-                    None => envelope.vars.get("auditQuery").cloned().unwrap_or_default(),
-                };
-                let report = crate::program_audit::scan(
-                    node.config["url"].as_str().unwrap_or_default(),
-                    &phrases,
-                ).await?;
-                let directory = ctx.data.join("exports").join(run_id);
-                std::fs::create_dir_all(&directory).map_err(Error::internal)?;
-                let name = format!("audit-{}.csv", Uuid::new_v4());
-                std::fs::write(directory.join(&name), &report.csv).map_err(Error::internal)?;
-                envelope.files.push(json!({
-                    "name": name, "runId": run_id, "format": "csv", "size": report.csv.len()
-                }));
-                envelope.text = report.summary;
-                push_log(envelope, envelope.text.clone());
-            }
+            let fetched = prefetch.page().await;
+            program_audit(ctx, run_id, node, envelope, dry, fetched).await?
         }
         "program_write" => apply_program_write(ctx, envelope, dry).await?,
         "template" => template(&node.config, envelope)?,
@@ -2638,11 +2862,25 @@ async fn execute(
     Ok(None)
 }
 
+/// Ссылка текущей карточки на сайте: запрашивается перед нодой, которой она нужна.
+/// Так карточки, отсеянные раньше «Условием», не тратят запрос к админке.
+async fn ensure_site_url(ctx: &Ctx, envelope: &mut Envelope) -> Result<()> {
+    let kind = envelope.meta["kind"].as_str().filter(|kind| ["tour", "excursion"].contains(kind));
+    let id = envelope.meta["programId"].as_u64();
+    if let (Some(kind), Some(id)) = (kind, id)
+        && envelope.meta["siteUrl"].is_null()
+    {
+        let kind = kind.to_owned();
+        envelope.meta["siteUrl"] = ctx.cms.program_site_url(&kind, id).await?;
+    }
+    Ok(())
+}
+
 async fn source(ctx: &Ctx, config: &Value, envelope: &mut Envelope, prefetch: &mut ProgramPrefetch) -> Result<()> {
     match config["from"].as_str().unwrap_or("cms") {
         "cms" => {
             let catalog = program_catalog(ctx, &["excursion","tour"]).await?;
-            let rows: Vec<_> = catalog.iter().map(|(name,target)| json!({"name":name,"id":target.id,"kind":target.kind})).collect();
+            let rows: Vec<_> = catalog.iter().map(|entry| json!({"name":entry.name,"id":entry.target.id,"kind":entry.target.kind})).collect();
             envelope.text = serde_json::to_string(&rows).map_err(Error::internal)?;
             envelope.meta = json!({"kind":"cms"});
             push_log(envelope, format!("Админка: загружено программ — {}", catalog.len()));
@@ -2727,6 +2965,107 @@ fn set_program(target: &ProgramRef, envelope: &mut Envelope, data: Value) {
     envelope.text = take_chars(&envelope.text, TEXT_LIMIT);
 }
 
+/// Переменные, которые «Устаревшие условия» оставляют для следующих нод в переборе.
+pub(crate) const AUDIT_VARS: &[&str] = &[
+    "auditStatus", "auditCount", "auditReason", "auditEnd", "auditQuote", "auditUrl", "auditError",
+];
+const AUDIT_FOUND: &str = "найдено";
+const AUDIT_CLEAN: &str = "чисто";
+const AUDIT_FAILED: &str = "ошибка";
+
+async fn program_audit(
+    ctx: &Ctx, run_id: &str, node: &Node, envelope: &mut Envelope, dry: bool,
+    fetched: Option<crate::program_audit::FetchedPage>,
+) -> Result<()> {
+    let phrases = render(node.config["phrases"].as_str().unwrap_or_default(), &Fields(envelope));
+    // Пустое поле в ноде — значит, берём фразу, которую ввели при запуске.
+    let phrases = if phrases.trim().is_empty() {
+        envelope.vars.get("auditQuery").cloned().unwrap_or_default()
+    } else {
+        phrases
+    };
+    let url = render(node.config["url"].as_str().unwrap_or_default(), &Fields(envelope)).trim().to_owned();
+    // После «Перебора программ» проверяем только текущую карточку. Своего обхода
+    // каталога в переборе нет: иначе карта сайта читалась бы заново на каждой карточке.
+    if envelope.meta["programId"].as_u64().is_some() {
+        let url = if url.is_empty() {
+            envelope.meta["siteUrl"].as_str().unwrap_or_default().trim().to_owned()
+        } else {
+            url
+        };
+        return audit_current_program(envelope, &url, &phrases, dry, fetched).await;
+    }
+    if dry {
+        envelope.text = "Холостой прогон проверки сроков".into();
+        return Ok(());
+    }
+    let report = crate::program_audit::scan(&url, &phrases).await?;
+    let directory = ctx.data.join("exports").join(run_id);
+    std::fs::create_dir_all(&directory).map_err(Error::internal)?;
+    let name = format!("audit-{}.csv", Uuid::new_v4());
+    std::fs::write(directory.join(&name), &report.csv).map_err(Error::internal)?;
+    envelope.files.push(json!({
+        "name": name, "runId": run_id, "format": "csv", "size": report.csv.len()
+    }));
+    envelope.text = report.summary;
+    push_log(envelope, envelope.text.clone());
+    Ok(())
+}
+
+/// Проверка одной карточки внутри перебора. Ошибка страницы не обрывает весь
+/// прогон: карточка получает статус «ошибка», а перебор идёт дальше.
+async fn audit_current_program(
+    envelope: &mut Envelope, url: &str, phrases: &str, dry: bool,
+    fetched: Option<crate::program_audit::FetchedPage>,
+) -> Result<()> {
+    for key in AUDIT_VARS {
+        envelope.vars.remove(*key);
+    }
+    let name = envelope.meta["name"].as_str().unwrap_or_default().to_owned();
+    envelope.vars.insert("auditUrl".into(), url.to_owned());
+    if dry {
+        envelope.vars.insert("auditStatus".into(), AUDIT_CLEAN.into());
+        envelope.vars.insert("auditCount".into(), "0".into());
+        push_log(envelope, format!("Устаревшие условия: холостой прогон, «{name}» не проверяли"));
+        return Ok(());
+    }
+    let result = if url.is_empty() {
+        Err(Error::bad("У карточки нет ссылки на сайт — вероятно, она не опубликована"))
+    } else {
+        crate::program_audit::check_page(url, phrases, fetched).await
+    };
+    match result {
+        Ok(page) => {
+            let mut reasons: Vec<&str> = Vec::new();
+            let mut ends: Vec<String> = Vec::new();
+            let mut quotes: Vec<&str> = Vec::new();
+            for hit in &page.hits {
+                if !reasons.contains(&hit.reason) { reasons.push(hit.reason); }
+                let end = hit.end_text();
+                if !end.is_empty() && !ends.contains(&end) { ends.push(end); }
+                if !quotes.contains(&hit.quote.as_str()) { quotes.push(&hit.quote); }
+            }
+            let count = page.hits.len();
+            let status = if count > 0 { AUDIT_FOUND } else { AUDIT_CLEAN };
+            envelope.vars.insert("auditUrl".into(), page.url.clone());
+            envelope.vars.insert("auditStatus".into(), status.into());
+            envelope.vars.insert("auditCount".into(), count.to_string());
+            envelope.vars.insert("auditReason".into(), reasons.join("; "));
+            envelope.vars.insert("auditEnd".into(), ends.join(", "));
+            envelope.vars.insert("auditQuote".into(), take_chars(&quotes.join(" | "), STORE_PREVIEW));
+            let found = if count > 0 { format!("находок — {count}: {}", reasons.join("; ")) } else { "всё актуально".into() };
+            push_log(envelope, format!("Устаревшие условия · «{name}»: {found}"));
+        }
+        Err(error) => {
+            envelope.vars.insert("auditStatus".into(), AUDIT_FAILED.into());
+            envelope.vars.insert("auditCount".into(), "0".into());
+            envelope.vars.insert("auditError".into(), error.1.clone());
+            push_log(envelope, format!("Устаревшие условия · «{name}»: не проверена — {}", error.1));
+        }
+    }
+    Ok(())
+}
+
 async fn read_program_details(
     ctx: &Ctx,
     envelope: &mut Envelope,
@@ -2767,13 +3106,19 @@ fn normalized_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Опубликованные карточки и число строк без признака публикации (они остаются).
+fn published_only(catalog: ProgramCatalog) -> (ProgramCatalog, usize) {
+    let unknown = catalog.iter().filter(|entry| entry.active.is_none()).count();
+    (catalog.into_iter().filter(|entry| entry.active != Some(false)).collect(), unknown)
+}
+
 async fn program_catalog(ctx: &Ctx, kinds: &[&str]) -> Result<ProgramCatalog> {
     let mut catalog = Vec::new();
     for kind in kinds {
         let list = ctx.cms.list(kind).await?;
         for row in list.as_array().into_iter().flatten() {
-            if let (Some(name), Some(id)) = (row["name"].as_str(), crate::cms::id_value(&row["id"])) {
-                catalog.push((name.to_owned(), ProgramRef {kind:(*kind).into(),id}));
+            if let Some(entry) = catalog_entry(kind, row) {
+                catalog.push(entry);
             }
         }
     }
@@ -2791,18 +3136,39 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
         };
         let catalog = match prefetch.catalog.take() {
             Some(mut catalog) => {
-                catalog.retain(|(_, target)| kinds.contains(&target.kind.as_str()));
+                catalog.retain(|entry| kinds.contains(&entry.target.kind.as_str()));
                 catalog
             }
             None => program_catalog(ctx, kinds).await?,
         };
         let mut pending = VecDeque::new();
         let mut seen = HashSet::new();
+        // Тип экскурсии по ID — для пакетной загрузки.
+        let types: HashMap<u64, u64> = catalog.iter()
+            .filter(|entry| entry.target.kind == "excursion")
+            .filter_map(|entry| Some((entry.target.id, entry.type_id?)))
+            .collect();
         if node.config["selection"] == "catalog" {
-            for (_, target) in catalog {
-                if seen.insert((target.kind.clone(), target.id)) {
-                    pending.push_back(target);
+            let total = catalog.len();
+            let catalog = if node.config["published"] == "active" {
+                let (kept, unknown) = published_only(catalog);
+                let note = if unknown > 0 {
+                    format!(". У {unknown} в списке нет признака публикации — оставлены, проверьте их «Условием»")
+                } else {
+                    String::new()
+                };
+                push_log(envelope, format!("Перебор: опубликованных — {} из {total}{note}", kept.len()));
+                kept
+            } else {
+                catalog
+            };
+            for entry in catalog {
+                if seen.insert((entry.target.kind.clone(), entry.target.id)) {
+                    pending.push_back(entry.target);
                 }
+            }
+            if pending.is_empty() {
+                return Err(Error::bad("В каталоге нет опубликованных программ этого типа"));
             }
         } else {
             let source = render(node.config["names"].as_str().unwrap_or("{{ text }}"), &Fields(envelope));
@@ -2817,8 +3183,8 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
             };
             if names.is_empty() { return Err(Error::bad("Нет названий для поиска программ")); }
             let mut index: HashMap<String, Vec<ProgramRef>> = HashMap::new();
-            for (name, target) in catalog {
-                index.entry(normalized_name(&name)).or_default().push(target);
+            for entry in catalog {
+                index.entry(normalized_name(&entry.name)).or_default().push(entry.target);
             }
             for name in names {
                 match index.get(&normalized_name(&name)).map(Vec::as_slice) {
@@ -2830,6 +3196,7 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
                 }
             }
         }
+        prefetch.load_bulk(&ctx.cms, &pending, &types, envelope).await;
         Box::new(ProgramBatch {node:node.id.clone(),pending,seed:batch_seed(envelope)})
     };
     let target = batch.pending.pop_front().ok_or_else(|| Error::bad("Нет программ для перебора"))?;
@@ -4323,6 +4690,263 @@ mod tests {
         assert!(!write.approved);
         assert_eq!(write.target.id, 42);
         assert_eq!(write.changes.unwrap()["priceFrom"], json!(2500));
+    }
+
+    #[test]
+    fn scenario_examples_import_and_pass_validation() {
+        // Готовые сценарии для «Импорт JSON» лежат в scenario-examples/: следим, чтобы не протухали.
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scenario-examples");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let data: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(data["name"].as_str().is_some_and(|name| !name.trim().is_empty()), "{}", path.display());
+            let graph = checked_graph(&data["graph"]).unwrap_or_else(|error| panic!("{}: {}", path.display(), error.1));
+            plan(&graph).unwrap_or_else(|error| panic!("{}: {}", path.display(), error.1));
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn audit_example_runs_over_program_each_and_prefetches_site_url() {
+        let data: Value = serde_json::from_str(include_str!("../scenario-examples/ustarevshie-usloviya.json")).unwrap();
+        let example: Graph = serde_json::from_value(data["graph"].clone()).unwrap();
+        let kinds: Vec<_> = plan(&example).unwrap().order.iter().map(|node| node.kind.clone()).collect();
+        assert_eq!(kinds, ["source", "program_each", "program_audit", "switch", "export", "export"]);
+        // Ссылка карточки нужна проверке, даже если её не вписали в шаблон явно.
+        let mut bare = example.clone();
+        bare.nodes.iter_mut().find(|node| node.kind == "program_audit").unwrap().config = json!({});
+        assert!(ProgramPrefetch::new(&plan(&bare).unwrap()).site_url);
+    }
+
+    #[test]
+    fn audit_url_template_is_validated_only_when_typed_by_hand() {
+        let text = node("src", "source", json!({"from":"text","text":"x"}));
+        for url in ["{{ meta.siteUrl }}", "", "https://excurspb.ru/walk/nevskiy/"] {
+            let audit = node("audit", "program_audit", json!({"url": url}));
+            assert!(planned(json!([text, audit]), json!([{"from":"src","to":"audit"}])).is_ok(), "{url}");
+        }
+        let audit = node("audit", "program_audit", json!({"url": "https://example.com/x"}));
+        assert!(planned(json!([text, audit]), json!([{"from":"src","to":"audit"}])).is_err());
+    }
+
+    #[tokio::test]
+    async fn audit_inside_program_batch_checks_only_the_current_card_and_never_fails_the_run() {
+        let mut envelope = Envelope {
+            meta: json!({"kind":"excursion","programId":2748,"name":"Дом учёных","siteUrl":null}),
+            ..Envelope::default()
+        };
+        envelope.vars.insert("auditReason".into(), "с прошлой карточки".into());
+        // Без ссылки на сайт карта сайта не читается: карточка получает статус «ошибка».
+        audit_current_program(&mut envelope, "", "", false, None).await.unwrap();
+        assert_eq!(envelope.vars["auditStatus"], AUDIT_FAILED);
+        assert_eq!(envelope.vars["auditCount"], "0");
+        assert!(envelope.vars["auditError"].contains("нет ссылки"));
+        assert!(!envelope.vars.contains_key("auditReason"), "итог прошлой карточки не должен протекать");
+
+        audit_current_program(&mut envelope, "https://example.com/x", "", false, None).await.unwrap();
+        assert_eq!(envelope.vars["auditStatus"], AUDIT_FAILED);
+        assert!(envelope.vars["auditError"].contains("excurspb.ru"));
+        assert!(!envelope.vars.contains_key("auditReason"));
+    }
+
+    #[test]
+    fn published_filter_uses_list_flags_and_keeps_rows_without_them() {
+        let rows = [
+            json!({"id":1,"name":"Активная","isActive":true,"excursionTypeId":2}),
+            json!({"id":2,"name":"Снятая","isActive":false}),
+            json!({"id":"3","name":"Архив","isActive":"1","isArchive":"1"}),
+            json!({"id":4,"name":"Флаг строкой","isActive":"0"}),
+            json!({"id":5,"name":"Без флага"}),
+            json!({"name":"Без ID"}),
+        ];
+        let catalog: ProgramCatalog = rows.iter().filter_map(|row| catalog_entry("excursion", row)).collect();
+        assert_eq!(catalog.len(), 5);
+        assert_eq!(catalog[0].type_id, Some(2));
+        let (kept, unknown) = published_only(catalog);
+        assert_eq!(kept.iter().map(|entry| entry.target.id).collect::<Vec<_>>(), [1, 5]);
+        assert_eq!(unknown, 1);
+    }
+
+    fn audit_plan(between: Option<Value>) -> Plan {
+        let mut nodes = vec![
+            node("src", "source", json!({"from":"text","text":""})),
+            node("each", "program_each", json!({"selection":"catalog","kind":"all","published":"active"})),
+        ];
+        let mut edges = vec![json!({"from":"src","to":"each"})];
+        let mut last = "each";
+        if let Some(gate) = between {
+            nodes.push(gate);
+            edges.push(json!({"from":"each","to":"gate"}));
+            last = "gate";
+        }
+        nodes.push(node("audit", "program_audit", json!({"url":"{{ meta.siteUrl }}"})));
+        let mut edge = json!({"from":last,"to":"audit"});
+        if last == "gate" { edge["port"] = json!("true"); }
+        edges.push(edge);
+        planned(json!(nodes), json!(edges)).unwrap()
+    }
+
+    #[test]
+    fn site_url_is_prefetched_only_when_every_card_needs_it() {
+        // Проверка сразу после перебора: ссылка нужна каждой карточке — тянем вместе с ней.
+        assert!(eager_site_url(&audit_plan(None)));
+        // После «Условия» — только для прошедших карточек, перед самой нодой.
+        let gate = node("gate", "condition", json!({"field":"program.isActive","op":"yes"}));
+        let plan = audit_plan(Some(gate));
+        assert!(!eager_site_url(&plan));
+        assert_eq!(node_site_url_need(plan.node("audit").unwrap()), SiteUrlNeed::Current);
+        // Выход прошлой ноды с ссылкой: без префетча её там не будет.
+        assert_eq!(site_url_need(&json!({"x":"{{ outputs.each.meta.siteUrl }}"})), SiteUrlNeed::Eager);
+        assert_eq!(site_url_need(&json!({"x":"{{ meta.siteUrl }}"})), SiteUrlNeed::Current);
+        assert_eq!(site_url_need(&json!({"x":"{{ meta.name }}"})), SiteUrlNeed::No);
+    }
+
+    #[test]
+    fn bulk_load_is_used_only_when_the_scenario_fits_its_fields() {
+        let base = |extra: Value, edge: Value| {
+            let src = node("src", "source", json!({"from":"text","text":""}));
+            let each = node("each", "program_each", json!({"selection":"catalog","kind":"all"}));
+            planned(json!([src, each, extra]), json!([{"from":"src","to":"each"}, edge])).unwrap()
+        };
+        let next = json!({"from":"each","to":"x"});
+        let fits = |config: Value, kind: &str| bulk_fits(&base(node("x", kind, config), next.clone()));
+        assert!(fits(json!({"format":"csv","filename":"x","csvColumns":{"SEO":"{{ program.seo.title }}","Цена":"{{ program.priceFrom }}"}}), "export"));
+        assert!(fits(json!({"scope":"sections"}), "program_data"));
+        let gate = node("x", "condition", json!({"field":"custom","path":"program.routes.*.id","valueType":"number","op":"not_empty"}));
+        let src = node("src", "source", json!({"from":"text","text":""}));
+        let each = node("each", "program_each", json!({"selection":"catalog","kind":"all"}));
+        let end = node("end", "stop", json!({"action":"skip"}));
+        let gated = planned(json!([src, each, gate, end]), json!([{"from":"src","to":"each"},{"from":"each","to":"x"},{"from":"x","to":"end","port":"true"}])).unwrap();
+        assert!(!bulk_fits(&gated));
+        assert!(!fits(json!({"scope":"all"}), "program_data"));
+        assert!(!fits(json!({"scope":"photos"}), "program_data"));
+        assert!(!fits(json!({"operation":"update","changes":"{\"priceFrom\":1}"}), "program_write"));
+        assert!(!fits(json!({"format":"md","filename":"{{ program }}"}), "export"));
+        assert!(!fits(json!({"format":"md","filename":"{{ program.photos }}"}), "export"));
+        assert!(!fits(json!({"format":"md","filename":"{{ outputs.each }}"}), "export"));
+        assert!(!fits(json!({"format":"md","filename":"{{ }}"}), "export"));
+        let example: Value = serde_json::from_str(include_str!("../scenario-examples/ustarevshie-usloviya.json")).unwrap();
+        assert!(bulk_fits(&plan(&serde_json::from_value(example["graph"].clone()).unwrap()).unwrap()));
+    }
+
+    #[derive(Default)]
+    struct BulkAdmin {
+        bulk: usize,
+        cards: Vec<u64>,
+        site_urls: usize,
+    }
+
+    async fn bulk_admin(
+        axum::extract::State(state): axum::extract::State<Arc<std::sync::Mutex<BulkAdmin>>>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<Value> {
+        let path = uri.path().to_owned();
+        let mut state = state.lock().unwrap();
+        if path.starts_with("/ajax/admin/get-excursion-by-type/1/") {
+            state.bulk += 1;
+            let rows: Vec<_> = (1..=60).map(|id| json!({"id":id,"name":format!("Экскурсия {id}"),"isActive":true,"description":"пакет"})).collect();
+            return axum::Json(json!({"success":true,"excursions":rows}));
+        }
+        if path.starts_with("/ajax/admin/entity-site-url/") {
+            state.site_urls += 1;
+            return axum::Json(json!({"success":true,"data":"https://excurspb.ru/x/"}));
+        }
+        let id: u64 = path.trim_end_matches("/get/").rsplit('/').next().unwrap().parse().unwrap();
+        state.cards.push(id);
+        axum::Json(json!({"success":true,"entity":{"id":id,"name":format!("Карточка {id}"),"description":"по одной"}}))
+    }
+
+    #[tokio::test]
+    async fn bulk_excursions_skip_per_card_reads_and_keep_order_with_other_cards() {
+        let state = Arc::new(std::sync::Mutex::new(BulkAdmin::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(axum::routing::post(bulk_admin)).with_state(Arc::clone(&state));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let cms = Arc::new(Cms::for_tests(format!("http://{address}")));
+
+        // 12 экскурсий типа 1 вперемешку с турами и экскурсией без типа.
+        let mut pending: VecDeque<ProgramRef> = VecDeque::new();
+        let mut types = HashMap::new();
+        for id in 1..=12u64 {
+            pending.push_back(ProgramRef { kind: "excursion".into(), id });
+            types.insert(id, 1);
+            if id % 3 == 0 {
+                pending.push_back(ProgramRef { kind: "tour".into(), id: 900 + id });
+            }
+        }
+        pending.push_back(ProgramRef { kind: "excursion".into(), id: 777 });
+        let mut prefetch = ProgramPrefetch {
+            concurrency: 4, scope: None, catalog: None, site_url: false, bulk_fits: true,
+            page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
+        };
+        let mut envelope = Envelope::default();
+        prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
+        assert_eq!(prefetch.bulk.len(), 12);
+        assert!(envelope.log.iter().any(|line| line.contains("Пакетная загрузка: экскурсий — 12")), "{:?}", envelope.log);
+
+        while let Some(target) = pending.pop_front() {
+            let data = prefetch.card(&cms, &target, &pending).await.unwrap();
+            assert_eq!(data["entity"]["id"], json!(target.id), "карточка не совпала с целью перебора");
+            let expected = if target.kind == "excursion" && target.id <= 12 { "пакет" } else { "по одной" };
+            assert_eq!(data["entity"]["description"], expected, "{}/{}", target.kind, target.id);
+        }
+        {
+            let seen = state.lock().unwrap();
+            assert_eq!(seen.bulk, 1);
+            let mut cards = seen.cards.clone();
+            cards.sort_unstable();
+            assert_eq!(cards, [777, 903, 906, 909, 912]);
+            assert_eq!(seen.site_urls, 0, "ссылка не нужна — не запрашиваем");
+        }
+
+        // Ссылка нужна: для карточек из пакета запрашивается только она, через ту же очередь.
+        for concurrency in [1, 4] {
+            *state.lock().unwrap() = BulkAdmin::default();
+            let mut pending: VecDeque<ProgramRef> = (1..=12).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
+            let mut prefetch = ProgramPrefetch {
+                concurrency, scope: None, catalog: None, site_url: true, bulk_fits: true,
+                page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
+            };
+            prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
+            while let Some(target) = pending.pop_front() {
+                let data = prefetch.card(&cms, &target, &pending).await.unwrap();
+                assert_eq!(data["entity"]["id"], json!(target.id));
+                assert_eq!(data["siteUrl"], "https://excurspb.ru/x/");
+            }
+            let seen = state.lock().unwrap();
+            assert_eq!((seen.bulk, seen.cards.len(), seen.site_urls), (1, 0, 12), "concurrency {concurrency}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn small_batches_and_unfit_scenarios_do_not_load_the_bulk() {
+        let cms = Arc::new(Cms::for_tests("http://127.0.0.1:9".into()));
+        let pending: VecDeque<ProgramRef> = (1..=3).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
+        let types: HashMap<u64, u64> = (1..=3).map(|id| (id, 1)).collect();
+        let mut prefetch = ProgramPrefetch {
+            concurrency: 4, scope: None, catalog: None, site_url: false, bulk_fits: true,
+            page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
+        };
+        let mut envelope = Envelope::default();
+        prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
+        assert!(prefetch.bulk.is_empty() && envelope.log.is_empty());
+        let many: VecDeque<ProgramRef> = (1..=8).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
+        let types: HashMap<u64, u64> = (1..=8).map(|id| (id, 1)).collect();
+        prefetch.bulk_fits = false;
+        prefetch.load_bulk(&cms, &many, &types, &mut envelope).await;
+        assert!(prefetch.bulk.is_empty() && envelope.log.is_empty());
+        // Админка недоступна — откат к чтению по одной, без ошибки прогона.
+        prefetch.bulk_fits = true;
+        prefetch.load_bulk(&cms, &many, &types, &mut envelope).await;
+        assert!(prefetch.bulk.is_empty());
+        assert!(envelope.log.iter().any(|line| line.contains("читаю карточки по одной")));
     }
 
     #[test]

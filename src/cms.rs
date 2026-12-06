@@ -128,6 +128,13 @@ impl Cms {
         Self::with_config(CMS_URL.into(), credentials, permissions, upload_type)
     }
 
+    /// Админка по другому адресу с готовыми учётными данными — для тестов с подменным сервером.
+    #[cfg(test)]
+    pub(crate) fn for_tests(root: String) -> Self {
+        let credentials = Credentials { username: "test".into(), password: "test".into() };
+        Self::with_config(root, Some(credentials), BTreeSet::new(), None).unwrap()
+    }
+
     fn with_config(
         root: String,
         credentials: Option<Credentials>,
@@ -348,16 +355,49 @@ impl Cms {
         let (response, site_url) = tokio::join!(
             self.post_as(&edit_path, json!({"joinEntities":[]}), &credentials, false),
             async {
-                if !include_site_url {
-                    return None;
+                if include_site_url {
+                    self.site_url_as(kind, id, &credentials).await
+                } else {
+                    Value::Null
                 }
-                let path = format!("/ajax/admin/entity-site-url/{kind}/{id}/");
-                self.post_as(&path, json!({}), &credentials, false).await.ok()
-                    .and_then(|mut response| response.get_mut("data").map(Value::take))
             }
         );
         let entity = require_entity(&response?, id)?;
         Ok(json!({"entity":entity,"siteUrl":site_url}))
+    }
+
+    /// Ссылка карточки на сайте. `null`, если админка её не отдала (например, карточка не опубликована).
+    pub(crate) async fn program_site_url(&self, kind: &str, id: u64) -> Result<Value> {
+        validate_program(kind)?;
+        let credentials = self.request_credentials().await?;
+        Ok(self.site_url_as(kind, id, &credentials).await)
+    }
+
+    async fn site_url_as(&self, kind: &str, id: u64, credentials: &Credentials) -> Value {
+        let path = format!("/ajax/admin/entity-site-url/{kind}/{id}/");
+        self.post_as(&path, json!({}), credentials, false).await.ok()
+            .and_then(|mut response| response.get_mut("data").map(Value::take))
+            .unwrap_or(Value::Null)
+    }
+
+    /// Основные поля всех экскурсий одного типа одним запросом. В ответе нет
+    /// развёрнутых `photos`, `routes`, `page` и связей типов — только ID связей.
+    pub(crate) async fn excursions_by_type(&self, type_id: u64) -> Result<Vec<Value>> {
+        let credentials = self.request_credentials().await?;
+        let request = self
+            .client
+            .post(format!("{}/ajax/admin/get-excursion-by-type/{type_id}/", self.root))
+            .basic_auth(&credentials.username, Some(&credentials.password))
+            .json(&json!({}));
+        let value = self.request_json(request, true).await?;
+        if value.get("success").and_then(Value::as_bool) == Some(false) {
+            return Err(Error::upstream(format!("Админка не отдала экскурсии типа {type_id}")));
+        }
+        value
+            .get("excursions")
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or_else(|| Error::upstream(format!("Админка вернула экскурсии типа {type_id} в неизвестном формате")))
     }
 
     pub async fn pages(&self) -> Result<Value> {

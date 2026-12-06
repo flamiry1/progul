@@ -30,6 +30,7 @@ import { Dropdown, Field, Modal, Notice } from './components';
 import { PhotoSearch, photoCredit, type Picture } from './PhotoEditor';
 import { NodePicker, ScenarioCanvasActions, ScenarioEdge, ScenarioNodeCard, type NodeSlot } from './ScenarioNodes';
 import {
+  AUDIT_VARS,
   chainOrder,
   configSummary,
   defaultConfig,
@@ -802,7 +803,8 @@ function inputChoices(nodeId: string, nodes: ScenarioFlowNode[], edges: FlowEdge
   const variables = new Map<string, string>();
   for (const node of [...upstream].reverse()) {
     const names = node.data.kind === 'variables' ? Object.keys(node.data.config.values ?? {})
-      : node.data.kind === 'transform' && node.data.config.target === 'var' ? [String(node.data.config.variable ?? 'result')] : [];
+      : node.data.kind === 'transform' && node.data.config.target === 'var' ? [String(node.data.config.variable ?? 'result')]
+      : node.data.kind === 'program_audit' ? AUDIT_VARS : [];
     for (const name of names.filter((name) => VARIABLE_NAME.test(name))) variables.set(name, node.data.title);
   }
   for (const [name, title] of variables) choices.push({value:'vars.' + name,label:name + ' · из «' + title + '»',group:'Переменные'});
