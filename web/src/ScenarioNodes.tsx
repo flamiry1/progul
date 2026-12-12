@@ -82,15 +82,16 @@ export function ScenarioNodeCard({ data, selected, id }: NodeProps<ScenarioFlowN
   const addLabel = (port: string | null, label?: string) =>
     'Добавить ноду после «' + data.title + '»' + (port ? ' · ветка «' + label + '»' : '');
   return (
-    <div className={'flow-node group-' + (groups[data.kind] ?? 'text') + (selected ? ' selected' : '') + (data.status ? ' ' + data.status : '') + (ports?.length ? ' has-ports' : '')}>
+    <div className={'flow-node group-' + (groups[data.kind] ?? 'text') + (selected ? ' selected' : '') + (data.status ? ' ' + data.status : '') + (data.issue ? ' issue-' + data.issue : '') + (ports?.length ? ' has-ports' : '')}>
       <Handle type="target" position={Position.Left} />
       <button type="button" className="flow-node-head" onClick={(event) => { event.stopPropagation(); actions?.edit(id); }}
-        aria-label={'Редактировать ноду «' + data.title + '»'} title={data.summary}>
+        aria-label={'Редактировать ноду «' + data.title + '»'} title={data.issueText || data.summary}>
         <span className="flow-node-icon"><Icon size={15} /></span>
         <span className="flow-node-text">
           <strong>{data.title}</strong>
           {data.summary && <small>{data.summary}</small>}
         </span>
+        {data.issue && !status && <span className={'flow-node-dot issue-' + data.issue} role="status" aria-label={data.issueText || (data.issue === 'error' ? 'ошибка' : 'предупреждение')} title={data.issueText} />}
         {status && <span className={'flow-node-dot ' + data.status} role="status" aria-label={status} title={status} />}
       </button>
       {ports === null ? <>

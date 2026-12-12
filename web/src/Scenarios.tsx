@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Plus, Upload, Workflow } from 'lucide-react';
+import { AlertTriangle, FilePlus2, Plus, Sparkles, Upload, Workflow } from 'lucide-react';
 import { api, message } from './api';
-import { Empty, Notice } from './components';
-import { defaultLimits, nextRunLabel, readScenarioGraph, runLabel, stepsLabel, type Scenario, type ScenarioSummary } from './scenarioModel';
+import { Empty, Modal, Notice } from './components';
+import { defaultLimits, nextRunLabel, readScenarioGraph, runLabel, stepsLabel, type Graph, type Scenario, type ScenarioSummary, type ScenarioTemplate } from './scenarioModel';
 
 export function ScenarioList({ open }: { open: (id: string) => void }) {
   const [rows, setRows] = useState<ScenarioSummary[]>([]);
+  const [templates, setTemplates] = useState<ScenarioTemplate[]>([]);
+  const [templateOpen, setTemplateOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -14,9 +16,13 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
     let active = true;
     void (async () => {
       try {
-        const list = await api<ScenarioSummary[]>('/scenarios');
+        const [list, presets] = await Promise.all([
+          api<ScenarioSummary[]>('/scenarios'),
+          api<ScenarioTemplate[]>('/scenarios/templates').catch(() => [] as ScenarioTemplate[]),
+        ]);
         if (!active) return;
         setRows(list);
+        setTemplates(presets);
       } catch (failure) {
         if (active) setError(message(failure));
       } finally {
@@ -28,15 +34,16 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
     };
   }, []);
 
-  async function create(file?: File) {
+  async function create(file?: File, preset?: { name: string; graph: Graph }) {
     setBusy(true);
     setError('');
+    setTemplateOpen(false);
     try {
       const imported = file ? await readScenarioGraph(file) : undefined;
-      const name = imported?.name || file?.name.replace(/\.json$/i,'') || 'Новый сценарий';
+      const name = preset?.name || imported?.name || file?.name.replace(/\.json$/i,'') || 'Новый сценарий';
       const scenario = await api<Scenario>('/scenarios', 'POST', {
         name: [...name].slice(0,120).join(''),
-        graph: imported?.graph ?? { nodes: [], edges: [], limits: defaultLimits },
+        graph: preset?.graph ?? imported?.graph ?? { nodes: [], edges: [], limits: defaultLimits },
       });
       open(scenario.id);
     } catch (failure) {
@@ -64,7 +71,8 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
                 if (file) void create(file);
               }}/>
           </label>
-          <button className="button primary" disabled={busy || loading} onClick={() => void create()}>
+          <button className="button primary" disabled={busy || loading}
+            onClick={() => templates.length ? setTemplateOpen(true) : void create()}>
             <Plus size={17} />Новый сценарий
           </button>
         </div>
@@ -115,6 +123,34 @@ export function ScenarioList({ open }: { open: (id: string) => void }) {
         </div>
       ) : (
         <Empty>Сценариев пока нет.</Empty>
+      )}
+      {templateOpen && (
+        <Modal title="Новый сценарий" close={() => setTemplateOpen(false)}>
+          <div className="stack">
+            <button type="button" className="palette-item" disabled={busy} onClick={() => void create()}>
+              <span className="palette-icon"><FilePlus2 size={17} /></span>
+              <span>
+                <strong>Пустой сценарий</strong>
+                <small>Начать с чистого холста и добавить нужные шаги вручную.</small>
+              </span>
+            </button>
+            <section className="palette-group">
+              <h3>Готовые шаблоны</h3>
+              <div className="palette-items">
+                {templates.map((template) => (
+                  <button key={template.id} type="button" className="palette-item" disabled={busy}
+                    onClick={() => void create(undefined, { name: template.name, graph: template.graph })}>
+                    <span className="palette-icon"><Sparkles size={17} /></span>
+                    <span>
+                      <strong>{template.name}</strong>
+                      <small>{template.description} · {stepsLabel(template.graph.nodes.length)}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          </div>
+        </Modal>
       )}
     </>
   );

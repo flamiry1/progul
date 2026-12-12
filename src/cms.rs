@@ -1025,6 +1025,13 @@ impl Cms {
         self.entity("photo", id).await
     }
 
+    pub(crate) fn photo_link(&self, path: &str) -> Option<reqwest::Url> {
+        let root = reqwest::Url::parse(&self.root).ok()?;
+        let url = root.join(path.trim()).ok()?;
+        (url.origin() == root.origin() && url.username().is_empty() && url.password().is_none()
+            && url.path() != "/" && !path.trim().is_empty()).then_some(url)
+    }
+
     pub async fn import_photo(&self, store: &Store, url: &str, thumbnail: Option<&str>, title: &str) -> Result<Value> {
         let bytes = crate::photos::download_for_cms(url, thumbnail, false).await?;
         self.upload_program_photo(store, title, bytes).await
@@ -1726,6 +1733,217 @@ mod tests {
             _ => return (StatusCode::NOT_FOUND, Json(json!({"success":false}))),
         };
         (StatusCode::OK, Json(result))
+    }
+
+    #[tokio::test]
+    async fn scenario_copies_only_confirmed_public_photo_source() {
+        use crate::{agents::Agents, scenarios::{RunOptions, ScenarioInput, Scenarios}};
+
+        let original = json!({"id":13,"src":"/cover.jpg","meta":{"source":"Figma","alt":"Обложка","sourcePublic":""}});
+        let target = Arc::new(Mutex::new(original.clone()));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image::RgbImage::new(8, 8)).unwrap();
+        let model_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/{file}", axum::routing::get(move || {
+                let jpeg = jpeg.clone();
+                async move { ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], jpeg) }
+            }))
+            .route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+                let call = model_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    let content = body["messages"][0]["content"].as_array().unwrap();
+                    assert_eq!(content.len(), if matches!(call, 0 | 4) { 4 } else { 3 });
+                    assert!(content[1..].iter().all(|image| image["image_url"]["url"].as_str().unwrap()
+                        .starts_with("data:image/jpeg;base64,")));
+                    let answer = match call {
+                        0 => "[1, 99]",
+                        1 => "Да, это тот же кадр.",
+                        2 => "true",
+                        3 => "false",
+                        4 => "[2]",
+                        5 | 6 => "Не удалось дать ответ.",
+                        _ => panic!("Лишний вызов модели"),
+                    };
+                    let event = json!({"choices":[{"delta":{"content":answer}}]});
+                    format!("data: {event}\n\ndata: [DONE]\n\n")
+                }
+            }))
+            .fallback(post(
+            |State(target): State<Arc<Mutex<Value>>>, uri: Uri, Json(body): Json<Value>| async move {
+                match uri.path() {
+                    "/ajax/admin-old/entity/tour/747/get/" => Json(json!({
+                        "success":true,"entity":{"id":747,"name":"Классика Петербурга","photosId":[12,13,14,15]}
+                    })),
+                    "/ajax/admin-old/entity/photo/12/get/" => Json(json!({
+                        "success":true,"entity":{"id":12,"src":"/original.jpg","meta":{"sourcePublic":"Автор / Фотобанк"}}
+                    })),
+                    "/ajax/admin-old/entity/photo/13/get/" => Json(json!({"success":true,"entity":*target.lock().await})),
+                    "/ajax/admin-old/entity/photo/14/get/" => Json(json!({
+                        "success":true,"entity":{"id":14,"src":"/other.jpg","meta":{}}
+                    })),
+                    "/ajax/admin-old/entity/photo/15/get/" => Json(json!({
+                        "success":true,"entity":{"id":15,"src":"/candidate.jpg","meta":{"sourcePublic":"Другой автор"}}
+                    })),
+                    "/ajax/admin-old/entity/photo/update/" if body["id"] == 13 => {
+                        *target.lock().await = body;
+                        Json(json!({"success":true}))
+                    }
+                    path => panic!("unexpected request: {path}"),
+                }
+            },
+        )).with_state(Arc::clone(&target));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let cms = Arc::new(Cms::with_config(
+            format!("http://{address}"),
+            Some(Credentials { username: "test".into(), password: "test".into() }),
+            BTreeSet::from(["photo.update".into()]),
+            None,
+        ).unwrap());
+        let store = Arc::new(Store::open(Path::new(":memory:")).unwrap());
+        crate::apiprov::save(&store, serde_json::from_value(json!({
+            "baseUrl":format!("http://{address}/v1"), "token":"test-photo-model"
+        })).unwrap()).unwrap();
+        let scenarios = Scenarios::new(Arc::clone(&store), Arc::new(Agents::new(std::env::temp_dir(), store)), cms, std::env::temp_dir());
+        let scenario = scenarios.create(ScenarioInput {
+            name: "Проверка переноса".into(),
+            graph: json!({"nodes":[
+                {"id":"start","type":"source","config":{"from":"program","kind":"tour","id":747}},
+                {"id":"photos","type":"program_data","config":{"scope":"photos"}},
+                {"id":"compare","type":"agent","config":{
+                    "agent":"api","taskKind":"image_matches","imageGroupBy":"meta.sourcePublic"
+                }},
+                {"id":"copy","type":"program_write","config":{
+                    "operation":"copy_photo_field","photoField":"sourcePublic","matches":"{{ outputs.compare.vars.imageMatches }}"
+                }}
+            ],"edges":[{"from":"start","to":"photos"},{"from":"photos","to":"compare"},{"from":"compare","to":"copy"}]}),
+            revision: None,
+        }).unwrap();
+        let run = scenarios.start(scenario["id"].as_str().unwrap(), RunOptions::default()).await.unwrap();
+        let wait_for = |status: &'static str| {
+            let scenarios = &scenarios;
+            let run = &run;
+            async move {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        let snapshot = scenarios.snapshot(run).unwrap();
+                        if snapshot["status"] == status {
+                            break snapshot;
+                        }
+                        assert_ne!(snapshot["status"], "error", "{snapshot}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }).await.unwrap()
+            }
+        };
+        let pending = wait_for("waiting").await;
+        assert_eq!(*target.lock().await, original);
+        let message = pending["approvals"][0]["message"].as_str().unwrap();
+        assert!(message.contains("Автор / Фотобанк"));
+        assert!(message.contains(&format!("Исходное фото: http://{address}/original.jpg")));
+        assert!(message.contains(&format!("Целевое фото: http://{address}/cover.jpg")));
+        let comparison = pending["steps"].as_array().unwrap().iter().find(|step| step["nodeId"] == "compare").unwrap();
+        let report = comparison["output"]["text"].as_str().unwrap();
+        assert!(report.contains("Для фото №13 модель вернула некорректный список"));
+        assert!(report.contains("Модель не смогла подтвердить сравнение фото №14 и №12"));
+        scenarios.approve(&run, "approve", pending["approvals"][0]["seq"].as_i64()).await.unwrap();
+        wait_for("done").await;
+        let mut expected = original;
+        expected["meta"]["sourcePublic"] = json!("Автор / Фотобанк");
+        assert_eq!(*target.lock().await, expected);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scenario_writes_automatically_and_reports_each_card_once() {
+        use crate::{agents::Agents, scenarios::{RunOptions, ScenarioInput, Scenarios}};
+
+        let target = Arc::new(Mutex::new(json!({"id":13,"src":"/cover.jpg","meta":{}})));
+        let router = Router::new().fallback(post(
+            |State(target): State<Arc<Mutex<Value>>>, uri: Uri, Json(body): Json<Value>| async move {
+                let value = match uri.path() {
+                    "/ajax/admin-old/entity/excursion/747/get/" => json!({
+                        "success":true,"entity":{"id":747,"name":"Изменённая","photosId":[12,13]}
+                    }),
+                    "/ajax/admin-old/entity/tour/748/get/" => json!({
+                        "success":true,"entity":{"id":748,"name":"Совпадало","photosId":[12,13]}
+                    }),
+                    "/ajax/admin-old/entity/tour/749/get/" => return (StatusCode::NOT_FOUND, Json(json!({}))),
+                    "/ajax/admin-old/entity/photo/12/get/" => json!({
+                        "success":true,"entity":{"id":12,"src":"/original.jpg","meta":{"sourcePublic":"Автор"}}
+                    }),
+                    "/ajax/admin-old/entity/photo/13/get/" => json!({"success":true,"entity":*target.lock().await}),
+                    "/ajax/admin-old/entity/photo/update/" if body["id"] == 13 => {
+                        assert_ne!(target.lock().await["meta"]["sourcePublic"], "Автор");
+                        *target.lock().await = body;
+                        json!({"success":true})
+                    }
+                    path => panic!("unexpected request: {path}"),
+                };
+                (StatusCode::OK, Json(value))
+            },
+        )).with_state(Arc::clone(&target));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let cms = Arc::new(Cms::with_config(
+            format!("http://{address}"), Some(Credentials { username: "test".into(), password: "test".into() }),
+            BTreeSet::from(["photo.update".into()]), None,
+        ).unwrap());
+        let dir = std::env::temp_dir().join(format!("progulki-scenario-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::open(Path::new(":memory:")).unwrap());
+        let scenarios = Scenarios::new(Arc::clone(&store), Arc::new(Agents::new(dir.clone(), store)), cms, dir.clone());
+        let selected = json!([
+            {"kind":"excursion","id":747,"photoIds":[13]}, {"kind":"tour","id":749,"photoIds":[13]},
+            {"kind":"tour","id":748,"photoIds":[13]}
+        ]);
+        let csv = |filename: &str| json!({
+            "format":"csv","filename":filename,"csvEnsure":"Изменено\nБез изменений",
+            "csvColumns":{"Ссылка":"/{{ meta.kind }}/{{ meta.programId }}/",
+                "Цели":"{{ vars.programPhotoIds }}","Итог":"{{ vars.programError }}{{ outputs.copy.text }}"}
+        });
+        let scenario = scenarios.create(ScenarioInput {
+            name: "Пакетный перенос".into(),
+            graph: json!({"nodes":[
+                {"id":"start","type":"source","config":{"from":"text"}},
+                {"id":"programs","type":"program_each","config":{"kind":"all","selection":"ids","programIds":selected.to_string(),"onError":"branch"}},
+                {"id":"copy","type":"program_write","config":{
+                    "operation":"copy_photo_field","approval":"automatic","matches":"[{\"from\":12,\"to\":13}]"
+                }},
+                {"id":"report","type":"export","config":csv("{{ vars.photoWriteStatus }}")},
+                {"id":"error","type":"export","config":csv("Без изменений")}
+            ],"edges":[{"from":"start","to":"programs"},
+                {"from":"programs","to":"copy","port":"program"},{"from":"programs","to":"error","port":"error"},
+                {"from":"copy","to":"report"}]}),
+            revision: None,
+        }).unwrap();
+        let run = scenarios.start(scenario["id"].as_str().unwrap(), RunOptions::default()).await.unwrap();
+        let finished = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let snapshot = scenarios.snapshot(&run).unwrap();
+                if snapshot["status"] == "done" {
+                    break snapshot;
+                }
+                assert!(matches!(snapshot["status"].as_str(), Some("queued" | "running")), "{snapshot}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(finished["files"].as_array().unwrap().len(), 2);
+        assert!(finished["approvals"].as_array().unwrap().is_empty());
+        assert_eq!(target.lock().await["meta"]["sourcePublic"], "Автор");
+        let read = |file| std::fs::read_to_string(scenarios.file(&run, file).unwrap().0).unwrap();
+        let changed = read("Изменено.csv");
+        let unchanged = read("Без изменений.csv");
+        assert_eq!(changed.matches("/excursion/747/").count(), 1);
+        assert!(changed.contains("[13]"));
+        assert_eq!(unchanged.matches("/tour/748/").count(), 1);
+        assert_eq!(unchanged.matches("/tour/749/").count(), 1);
+        assert!(!unchanged.contains("/excursion/747/"));
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

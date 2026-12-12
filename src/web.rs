@@ -176,6 +176,7 @@ fn router(app: App, distribution: PathBuf) -> Router {
         .route("/agents/sessions/{id}", get(agent_snapshot).delete(agent_close))
         .route("/scenarios", get(scenario_list).post(scenario_new))
         .route("/scenarios/nodes", get(scenario_nodes))
+        .route("/scenarios/templates", get(scenario_templates))
         .route("/scenarios/validate", post(scenario_validate))
         .route(
             "/scenarios/{id}",
@@ -778,11 +779,18 @@ async fn scenario_nodes() -> Json<Value> {
     Json(Scenarios::registry())
 }
 
+async fn scenario_templates() -> Json<Value> {
+    Json(Scenarios::templates())
+}
+
 async fn scenario_validate(
     State(app): State<App>,
     Json(input): Json<Value>,
-) -> Result<Json<Value>> {
-    Ok(Json(app.scenarios.validate(&input["graph"])?))
+) -> Response {
+    match app.scenarios.validate_detailed(&input["graph"]) {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(body) => (StatusCode::BAD_REQUEST, Json(body)).into_response(),
+    }
 }
 
 async fn scenario_get(State(app): State<App>, Path(id): Path<String>) -> Result<Json<Value>> {

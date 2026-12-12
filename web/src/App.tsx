@@ -128,6 +128,7 @@ export function App() {
         </div>
         {screen==='scenarios' && (scenario
           ? <ScenarioEditor key={scenario + ':' + viewKey} id={scenario} drafts={drafts} initialRun={location.run} back={() => { setLocation({screen:'scenarios'}); window.scrollTo({top:0}); }}
+            openScenario={(nextId) => { setViewKey((value) => value+1); setLocation({screen:'scenarios',scenario:nextId}); window.scrollTo({top:0}); }}
             openHistory={(run) => { setLocation({screen:'history',run}); window.scrollTo({top:0}); }}/>
           : <ScenarioList open={(id) => { setViewKey((value) => value+1); setLocation({screen:'scenarios',scenario:id}); window.scrollTo({ top:0 }); }}/>)}
         {screen==='history' && <ScenarioHistory openId={location.run} select={(run) => setLocation({screen:'history',run})}

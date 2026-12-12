@@ -1,0 +1,61 @@
+{
+  "name": "Восстановление отображаемых источников фото",
+  "graph": {
+    "nodes": [
+      {
+        "id": "cms",
+        "type": "source",
+        "title": "Админка",
+        "config": {},
+        "position": { "x": 30, "y": 120 }
+      },
+      {
+        "id": "programs",
+        "type": "program_each",
+        "title": "Перебор программ",
+        "config": {
+          "selection": "names",
+          "kind": "all",
+          "names": "Классика Петербурга, 5 дней (октябрь-апрель)"
+        },
+        "position": { "x": 360, "y": 120 }
+      },
+      {
+        "id": "photos",
+        "type": "program_data",
+        "title": "Данные программы",
+        "config": { "scope": "photos" },
+        "position": { "x": 690, "y": 120 }
+      },
+      {
+        "id": "compare",
+        "type": "agent",
+        "title": "Агент",
+        "config": {
+          "agent": "api",
+          "taskKind": "image_matches",
+          "images": "{{ programDetails.photos }}",
+          "imageGroupBy": "meta.sourcePublic"
+        },
+        "position": { "x": 1020, "y": 120 }
+      },
+      {
+        "id": "copy",
+        "type": "program_write",
+        "title": "Изменить программу в админке",
+        "config": {
+          "operation": "copy_photo_field",
+          "photoField": "sourcePublic",
+          "matches": "{{ outputs.compare.vars.imageMatches }}"
+        },
+        "position": { "x": 1350, "y": 120 }
+      }
+    ],
+    "edges": [
+      { "from": "cms", "to": "programs" },
+      { "from": "programs", "to": "photos" },
+      { "from": "photos", "to": "compare" },
+      { "from": "compare", "to": "copy" }
+    ]
+  }
+}

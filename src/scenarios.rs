@@ -6,13 +6,14 @@
 //! У узлов записи подтверждение привязано к снимку карточки и набору правок.
 
 use crate::{
-    agents::Agents,
+    agents::{Agents, Selection},
     cms::{Cms, Confirm, Update},
     cron::{self, Schedule},
     error::{Error, Result},
-    materials,
+    materials, photo_review,
     store::Store,
 };
+use futures_util::{StreamExt, stream};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -43,6 +44,21 @@ const MAX_PROGRAM_CONCURRENCY: usize = 8;
 const PROGRAM_EACH_TITLE: &str = "Перебор программ";
 const PAUSED_PREFETCH_TTL: Duration = Duration::from_secs(60);
 const MAX_NODES: usize = 20;
+const MAX_LIMIT_STEPS: usize = 1000;
+const MAX_LIMIT_MINUTES: u64 = 10_080;
+const VALID_AGENTS: &[&str] = &["codex", "gemini", "api"];
+const VALID_TASK_KINDS: &[&str] = &[
+    "",
+    "auto",
+    "program",
+    "program_text",
+    "program_names",
+    "program_changes",
+    "photo_query",
+    "image_matches",
+    "dzen",
+    "article",
+];
 const KEEP_RUNS: i64 = 200;
 const STORE_PREVIEW: usize = 20_000;
 /// Шаги храним только у последних прогонов сценария: по ним видно, как шёл последний запуск.
@@ -257,6 +273,15 @@ struct ProgramRef {
     id: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelectedProgram {
+    #[serde(flatten)]
+    target: ProgramRef,
+    #[serde(default)]
+    photo_ids: Option<Vec<u64>>,
+}
+
 /// Строка списка админки: этого хватает, чтобы отобрать карточки до чтения каждой.
 #[derive(Clone)]
 struct CatalogEntry {
@@ -397,6 +422,9 @@ struct ProgramPrefetch {
     concurrency: usize,
     scope: Option<ProgramDataScope>,
     catalog: Option<ProgramCatalog>,
+    /// Нужно ли ноде `source` (`from: "cms"`) загружать весь каталог админки.
+    load_catalog: bool,
+    selected_photos: Option<HashMap<(String, u64), Vec<u64>>>,
     /// Ссылку на сайт читать вместе с карточкой. Иначе её запрашивает только та
     /// нода, которой она нужна (`ensure_site_url`).
     site_url: bool,
@@ -417,7 +445,7 @@ impl ProgramPrefetch {
         let mut concurrency = 1;
         let mut scope = None;
         if let Some(node) = plan.order.iter().find(|node| node.kind == "program_each")
-            && let Some(next) = plan.next(&node.id, None)
+            && let Some(next) = plan.next(&node.id, program_branch(node))
         {
             concurrency = program_concurrency(&node.config).unwrap_or(DEFAULT_PROGRAM_CONCURRENCY);
             scope = (next.kind == "program_data").then(|| ProgramDataScope::from_node(next));
@@ -426,6 +454,8 @@ impl ProgramPrefetch {
             concurrency,
             scope,
             catalog: None,
+            load_catalog: source_needs_catalog(plan),
+            selected_photos: None,
             site_url: eager_site_url(plan),
             bulk_fits: bulk_fits(plan),
             page: eager_site_url(plan) && plan.order.iter().any(|node| node.kind == "program_audit"),
@@ -546,6 +576,50 @@ struct ProgramWrite {
     base: serde_json::Map<String, Value>,
     changes: Option<serde_json::Map<String, Value>>,
     approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    photo_source: Option<PhotoSourceCopy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    photo_sources: Vec<PendingPhotoSource>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PhotoSourceCopy {
+    from: u64,
+    to: u64,
+    source_image: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct PendingPhotoSource {
+    pair: PhotoSourceCopy,
+    target_image: String,
+    previous_source: String,
+    value: String,
+    #[serde(default = "default_photo_field")]
+    field: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageMatch {
+    from: u64,
+    to: u64,
+    #[serde(default)]
+    source_image: Option<String>,
+    #[serde(default)]
+    target_image: Option<String>,
+}
+
+const COPY_PHOTO_FIELDS: &[(&str, &str)] = &[
+    ("sourcePublic", "Источник для отображения на сайте"),
+    ("source", "Источник"),
+    ("alt", "Alt"),
+    ("title", "Заголовок"),
+    ("uploader", "Кто загрузил"),
+];
+
+fn default_photo_field() -> String {
+    COPY_PHOTO_FIELDS[0].0.into()
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -654,6 +728,39 @@ fn template_paths(value: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// Нужен ли сценарию полный каталог админки на шаге `source` (`from: "cms"`).
+/// Если сразу после `source` стоит `program_each` в режиме `ids` и ни одна нода
+/// не читает `outputs.<source>.*`, каталог можно не тянуть.
+fn source_needs_catalog(plan: &Plan) -> bool {
+    let start = plan.start();
+    if start.kind != "source" || start.config["from"].as_str().unwrap_or("cms") != "cms" {
+        return false;
+    }
+    let Some(next) = plan.next(&start.id, None) else {
+        return true;
+    };
+    if next.kind != "program_each" || next.config["selection"] != "ids" {
+        return true;
+    }
+    let start_id = start.id.as_str();
+    let reads_source = plan.order.iter().any(|node| {
+        let mut paths = Vec::new();
+        template_paths(&node.config, &mut paths);
+        paths.iter().any(|path| {
+            let mut parts = path.split('.').filter(|part| !part.is_empty());
+            match parts.next() {
+                None => true,
+                Some("outputs") => match parts.next() {
+                    None => true,
+                    Some(id) => id == start_id,
+                },
+                _ => false,
+            }
+        })
+    });
+    reads_source
+}
+
 /// Когда нужна ссылка карточки на сайте.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SiteUrlNeed {
@@ -701,7 +808,7 @@ fn eager_site_url(plan: &Plan) -> bool {
         // Одна карточка из источника: читать сразу, если ссылка вообще нужна.
         return plan.order.iter().any(|node| node_site_url_need(node) != SiteUrlNeed::No);
     };
-    let mut current = plan.next(&each.id, None);
+    let mut current = plan.next(&each.id, program_branch(each));
     while let Some(node) = current {
         if matches!(node.kind.as_str(), "condition" | "switch") {
             return false;
@@ -801,6 +908,12 @@ struct Handle {
 }
 
 impl Handle {
+    async fn wait_until_cancelled(&self) {
+        while !self.cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     fn discard_prefetch(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         if let Ok(mut prefetch) = self.prefetch.try_lock() {
@@ -997,14 +1110,110 @@ impl Scenarios {
         Ok(())
     }
 
-    pub fn validate(&self, graph: &Value) -> Result<Value> {
-        let graph = checked_graph(graph)?;
-        let plan = plan(&graph)?;
-        Ok(json!({
-            "ok": true,
-            "order": plan.order.iter().map(|node| json!({"id": node.id, "type": node.kind})).collect::<Vec<_>>(),
-            "steps": plan.order.len()
-        }))
+    /// Подробная проверка графа: возвращает ошибки и предупреждения с привязкой к `nodeId`.
+    pub fn validate_detailed(&self, graph: &Value) -> std::result::Result<Value, Value> {
+        let graph: Graph = match serde_json::from_value(graph.clone()) {
+            Ok(graph) => graph,
+            Err(_) => {
+                let message = "Граф сценария записан неверно: ожидаются ноды и связи";
+                return Err(json!({
+                    "error": message,
+                    "issues": [Diagnostic::error(None, message)]
+                }));
+            }
+        };
+        if graph.nodes.is_empty() && graph.edges.is_empty() {
+            let message = "В сценарии нет ни одной ноды";
+            return Err(json!({
+                "error": message,
+                "issues": [Diagnostic::error(None, message)]
+            }));
+        }
+        match plan_detailed(&graph) {
+            Ok(plan) => {
+                let warnings = collect_warnings(&plan);
+                let mut body = json!({
+                    "ok": true,
+                    "order": plan.order.iter().map(|node| json!({"id": node.id, "type": node.kind})).collect::<Vec<_>>(),
+                    "steps": plan.order.len()
+                });
+                if !warnings.is_empty() {
+                    body["warnings"] = json!(warnings);
+                }
+                Ok(body)
+            }
+            Err(issues) => {
+                let first = issues.first().cloned().unwrap_or_else(|| Diagnostic::error(None, "Граф сценария содержит ошибки"));
+                Err(json!({
+                    "error": first.message,
+                    "nodeId": first.node_id,
+                    "issues": issues
+                }))
+            }
+        }
+    }
+
+    /// Встроенные шаблоны для быстрого создания типовых сценариев.
+    pub fn templates() -> Value {
+        let parse = |id: &str, description: &str, raw: &str| -> Value {
+            let data: Value = serde_json::from_str(raw).unwrap_or_default();
+            json!({
+                "id": id,
+                "name": data["name"],
+                "description": description,
+                "graph": data["graph"]
+            })
+        };
+        json!([
+            parse(
+                "ustarevshie-usloviya",
+                "Проверяет опубликованные программы на истёкшие акции и даты и собирает два CSV-отчёта.",
+                include_str!("../scenario-examples/ustarevshie-usloviya.json")
+            ),
+            parse(
+                "photo-source-restore",
+                "Сопоставляет фото карточки через агента и переносит отображаемый источник с подтверждением.",
+                include_str!("../scenario-examples/photo-source-tour-747.json")
+            ),
+            {
+                "id": "photo-gallery-audit",
+                "name": "Аудит фотогалереи программ",
+                "description": "Находит опубликованные карточки, в которых меньше 3 фотографий, и сохраняет список в CSV.",
+                "graph": {
+                    "nodes": [
+                        {"id": "cms", "type": "source", "title": "Админка", "config": {}, "position": {"x": 45, "y": 100}},
+                        {"id": "programs", "type": "program_each", "title": "Опубликованные программы", "config": {"selection": "catalog", "kind": "all", "published": "active", "concurrency": "4"}, "position": {"x": 325, "y": 100}},
+                        {"id": "check", "type": "condition", "title": "Меньше 3 фото", "config": {"field": "program.photosCount", "op": "lt", "value": "3"}, "position": {"x": 605, "y": 100}},
+                        {"id": "report", "type": "export", "title": "CSV: мало фото", "config": {"format": "csv", "filename": "Мало фото", "csvColumns": {"Фото": "{{ program.photosCount }}", "Ссылка": "{{ meta.siteUrl }}"}}, "position": {"x": 885, "y": 100}}
+                    ],
+                    "edges": [
+                        {"from": "cms", "to": "programs"},
+                        {"from": "programs", "to": "check"},
+                        {"from": "check", "to": "report", "port": "true"}
+                    ],
+                    "limits": {"steps": 40, "minutes": 60}
+                }
+            },
+            {
+                "id": "program-description-agent",
+                "name": "Описание программы через агента",
+                "description": "Загружает выбранные карточки по названиям, готовит текст через агента и сохраняет в Markdown.",
+                "graph": {
+                    "nodes": [
+                        {"id": "cms", "type": "source", "title": "Админка", "config": {}, "position": {"x": 45, "y": 100}},
+                        {"id": "programs", "type": "program_each", "title": "Выбранные программы", "config": {"selection": "names", "kind": "all", "names": "Название программы", "concurrency": "4"}, "position": {"x": 325, "y": 100}},
+                        {"id": "writer", "type": "agent", "title": "Подготовка текста", "config": {"agent": "codex", "taskKind": "program", "instruction": "Подготовь краткое продающее описание программы, сохраняя факты.", "context": "{{ text }}"}, "position": {"x": 605, "y": 100}},
+                        {"id": "file", "type": "export", "title": "Сохранить Markdown", "config": {"format": "md", "filename": "{{ meta.name }} — описание"}, "position": {"x": 885, "y": 100}}
+                    ],
+                    "edges": [
+                        {"from": "cms", "to": "programs"},
+                        {"from": "programs", "to": "writer"},
+                        {"from": "writer", "to": "file"}
+                    ],
+                    "limits": {"steps": 40, "minutes": 30}
+                }
+            }
+        ])
     }
 
     /// Каталог узлов: фронт строит по нему формы инспектора.
@@ -1017,14 +1226,19 @@ impl Scenarios {
             },
             {
                 "type": "program_each", "title": PROGRAM_EACH_TITLE, "icon": "inbox",
-                "summary": "Загружает карточки из админки по названиям или из всего каталога. Описание, цена, SEO и ID тегов доступны в следующих нодах через «Вставить данные».",
+                "summary": "Загружает карточки из админки по названиям, по ID или из всего каталога. Описание, цена, SEO и ID тегов доступны в следующих нодах через «Вставить данные».",
                 "config": [
                     {"key":"selection","label":"Какие карточки","type":"select","default":"names",
-                     "options":[{"value":"names","label":"По названиям"},{"value":"catalog","label":"Весь каталог"}]},
+                     "options":[{"value":"names","label":"По названиям"},{"value":"ids","label":"По типу и ID"},{"value":"catalog","label":"Весь каталог"}]},
+                    {"key":"programIds","label":"Список программ","type":"template","rows":6,"when":{"selection":"ids"},
+                     "hint":"JSON-массив объектов с kind и id. Необязательный photoIds передаёт ID фото для сравнения. Можно загрузить CSV."},
+                    {"key":"onError","label":"При ошибке карточки","type":"select","default":"stop",
+                     "options":[{"value":"stop","label":"Остановить сценарий"},{"value":"branch","label":"Перейти по ветке ошибки"}]},
                     {"key":"published","label":"Публикация","type":"select","default":"active","when":{"selection":"catalog"},
                      "options":[{"value":"active","label":"Только опубликованные"},{"value":"all","label":"Все, включая снятые и архив"}],
                      "hint":"Снятые с публикации отсеиваются по списку админки, до чтения карточек."},
                     {"key": "kind", "label": "Тип программы", "type": "select", "default": "all",
+                     "when": {"selection": ["names", "catalog"]},
                      "options": [{"value": "all", "label": "Экскурсии и туры"},
                                  {"value": "excursion", "label": "Экскурсии"},
                                  {"value": "tour", "label": "Туры"}]},
@@ -1061,7 +1275,15 @@ impl Scenarios {
                 "config": [
                     {"key": "operation", "label": "Действие", "type": "select", "default": "update",
                      "options": [{"value": "update", "label": "Обновить поля"},
-                                 {"value": "delete", "label": "Удалить карточку"}]},
+                                 {"value": "delete", "label": "Удалить карточку"},
+                                 {"value": "copy_photo_field", "label": "Заполнить поле фото из другого фото"}]},
+                    {"key":"photoField","label":"Какое поле заполнить","type":"select","default":COPY_PHOTO_FIELDS[0].0,
+                     "options":COPY_PHOTO_FIELDS.iter().map(|(value,label)| json!({"value":value,"label":label})).collect::<Vec<_>>(),
+                     "when":{"operation":"copy_photo_field"}},
+                    {"key":"matches","label":"Пары фотографий","type":"template","default":"{{ vars.imageMatches }}","rows":3,
+                     "when":{"operation":"copy_photo_field"},"hint":"Список пар с ноды «Агент» или JSON с полями from и to. Оба фото должны быть прикреплены к текущей программе."},
+                    {"key":"approval","label":"Подтверждение записи","type":"select","default":"required","when":{"operation":"copy_photo_field"},
+                     "options":[{"value":"required","label":"Подтверждать вручную"},{"value":"automatic","label":"Заполнять автоматически"}]},
                     {"key": "changes", "label": "Правки в JSON", "type": "template", "rows": 5,
                      "default": "{{ text }}", "when": {"operation":"update"},
                      "hint": "Ответ агента или JSON с изменёнными полями, например {\"priceFrom\":2500}."}
@@ -1089,7 +1311,7 @@ impl Scenarios {
             },
             {
                 "type": "agent", "title": "Агент", "icon": "bot",
-                "summary": "ACP-агент переписывает материалы по заданию",
+                "summary": "Выполняет задания с текстом и изображениями",
                 "config": [
                     {"key": "agent", "label": "Агент", "type": "agent", "default": "codex"},
                     {"key": "taskKind", "label": "Тип задачи", "type": "select", "default": "auto",
@@ -1098,13 +1320,22 @@ impl Scenarios {
                                  {"value": "program_names", "label": "Названия программ для поиска"},
                                  {"value": "program_changes", "label": "Правки полей админки (JSON)"},
                                  {"value": "photo_query", "label": "Поисковый запрос для фото"},
+                                 {"value": "image_matches", "label": "Сопоставить изображения"},
                                  {"value": "dzen", "label": "Статья для Дзена"},
                                  {"value": "article", "label": "Статья для сайта"}]},
                     {"key": "model", "label": "Модель", "type": "model"},
+                    {"key":"images","label":"Список изображений","type":"template","rows":3,"default":"{{ programDetails.photos }}",
+                     "when":{"taskKind":"image_matches"},"hint":"Подставьте список фото из «Данные программы» или JSON с полями id и src."},
+                    {"key":"imageGroupBy","label":"Разделить фото по заполненности поля","type":"text",
+                     "when":{"taskKind":"image_matches"},"hint":"Например, meta.alt. Фото с пустым полем сравнятся с фото, у которых оно заполнено. Пустая настройка сравнит весь список."},
+                    {"key":"imageTargetIds","label":"ID целевых фото","type":"template","rows":2,"when":{"taskKind":"image_matches"},
+                     "hint":"Необязательный JSON-массив. Ограничивает, для каких фото ищем пары."},
                     {"key": "instruction", "label": "Задание", "type": "template", "rows": 3,
+                     "when":{"taskKind":["auto","program","program_text","program_names","program_changes","photo_query","dzen","article"]},
                      "placeholder": "Например, подготовь короткое описание экскурсии",
                      "hint": "Если оставить пустым, агент возьмёт задание из предыдущей ноды «Шаблон», когда оно задано."},
                     {"key": "context", "label": "Данные для агента", "type": "template", "rows": 4, "default": "{{ text }}",
+                     "when":{"taskKind":["auto","program","program_text","program_names","program_changes","photo_query","dzen","article"]},
                      "placeholder": "{{ text }}",
                      "hint": "{{ text }} — текущий текст из цепочки, {{ vars.summary }} — переменная summary, {{ meta.name }} — название. Можно объединять их в одном поле."}
                 ]
@@ -1210,7 +1441,7 @@ impl Scenarios {
             },
             {
                 "type": "export", "title": "Файл", "icon": "download",
-                "summary": "Сохраняет результат файлом: markdown, HTML или DOCX",
+                "summary": "Сохраняет результат файлом: Markdown, HTML, DOCX или CSV",
                 "config": [
                     {"key": "format", "label": "Формат", "type": "select", "default": "md",
                      "options": [{"value": "md", "label": "Markdown"},
@@ -1219,7 +1450,9 @@ impl Scenarios {
                                  {"value":"csv","label":"CSV со списком программ"}]},
                     {"key": "filename", "label": "Имя файла", "type": "template",
                      "hint": "Без расширения: {{ meta.name }} — материал"},
-                    {"key":"csvColumns","label":"Дополнительные колонки CSV","type":"map","when":{"format":"csv"}}
+                    {"key":"csvColumns","label":"Дополнительные колонки CSV","type":"map","when":{"format":"csv"}},
+                    {"key":"csvEnsure","label":"Создать CSV даже без строк","type":"template","rows":2,"when":{"format":"csv"},
+                     "hint":"Необязательно. По одному имени файла без расширения на строку."}
                 ]
             },
             {
@@ -1690,11 +1923,14 @@ impl Scenarios {
             if input.enabled {
                 graph_plan(&scenario)?;
             }
-            connection.execute(
+            let updated = connection.execute(
                 "UPDATE scenarios SET schedule=?2, enabled=?3, revision=revision+1,
-                 updated=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-                rusqlite::params![id, schedule, i64::from(input.enabled)],
+                 updated=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND (?4 IS NULL OR revision=?4)",
+                rusqlite::params![id, schedule, i64::from(input.enabled), input.revision],
             )?;
+            if updated == 0 {
+                return Err(Error::conflict("Сценарий уже изменили"));
+            }
         }
         self.get(id)
     }
@@ -1739,19 +1975,30 @@ impl Scenarios {
                     COALESCE(json_extract(output,'$.meta.programId'),json_extract(input,'$.meta.programId')),
                     COALESCE(json_extract(output,'$.meta.name'),json_extract(input,'$.meta.name')),
                     COALESCE(json_extract(output,'$.meta.kind'),json_extract(input,'$.meta.kind')),
-                    json_extract(output,'$.port')
+                    json_extract(output,'$.port'),node
              FROM run_steps WHERE run_id=?1 ORDER BY seq,rowid",
         )?;
         let rows = query.query_map([id], |row| {
             let node_id: String = row.get(0)?;
             let fallback = graph.as_ref().and_then(|graph| graph.nodes.iter().find(|node| node.id == node_id));
+            let port: Option<String> = row.get(11)?;
+            let stored_node: Option<Node> = row
+                .get::<_, Option<String>>(12)?
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+            let port_text = port.as_deref().map(|port| {
+                stored_node
+                    .as_ref()
+                    .or(fallback)
+                    .map(|node| port_label(node, port))
+                    .unwrap_or_else(|| port.to_owned())
+            });
             Ok(json!({
                 "nodeId":node_id,"seq":row.get::<_,i64>(1)?,"status":row.get::<_,String>(2)?,
                 "error":row.get::<_,Option<String>>(3)?,"started":row.get::<_,String>(4)?,"finished":row.get::<_,Option<String>>(5)?,
                 "kind":row.get::<_,Option<String>>(6)?.or_else(|| fallback.map(|node| node.kind.clone())),
                 "title":row.get::<_,Option<String>>(7)?.or_else(|| fallback.map(node_name)),
                 "programId":row.get::<_,Option<i64>>(8)?,"programName":row.get::<_,Option<String>>(9)?,
-                "programKind":row.get::<_,Option<String>>(10)?,"port":row.get::<_,Option<String>>(11)?
+                "programKind":row.get::<_,Option<String>>(10)?,"port":port,"portLabel":port_text
             }))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!(rows))
@@ -2136,103 +2383,252 @@ fn prune_run_steps(ctx: &Ctx, run_id: &str) {
     prune_steps(ctx, scenario_id.as_deref());
 }
 
-fn plan(graph: &Graph) -> Result<Plan> {
-    if graph.nodes.is_empty() {
-        return Err(Error::bad("В сценарии нет ни одной ноды"));
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostic {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    pub severity: &'static str,
+    pub message: String,
+}
+
+impl Diagnostic {
+    fn error(node_id: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            node_id: node_id.map(str::to_owned),
+            severity: "error",
+            message: message.into(),
+        }
     }
-    if graph.nodes.iter().filter(|node| node.kind == "program_each").count() > 1 {
-        return Err(Error::bad("В сценарии поддерживается один перебор программ"));
+
+    fn warning(node_id: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            node_id: node_id.map(str::to_owned),
+            severity: "warning",
+            message: message.into(),
+        }
+    }
+}
+
+fn is_valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn plan(graph: &Graph) -> Result<Plan> {
+    plan_detailed(graph).map_err(|issues| {
+        Error::bad(
+            issues
+                .into_iter()
+                .next()
+                .map(|issue| issue.message)
+                .unwrap_or_else(|| "Граф сценария содержит ошибки".into()),
+        )
+    })
+}
+
+fn plan_detailed(graph: &Graph) -> std::result::Result<Plan, Vec<Diagnostic>> {
+    if graph.nodes.is_empty() {
+        return Err(vec![Diagnostic::error(None, "В сценарии нет ни одной ноды")]);
+    }
+    if graph.limits.steps == 0 || graph.limits.steps > MAX_LIMIT_STEPS {
+        return Err(vec![Diagnostic::error(
+            None,
+            format!("Лимит шагов: от 1 до {MAX_LIMIT_STEPS}"),
+        )]);
+    }
+    if graph.limits.minutes == 0 || graph.limits.minutes > MAX_LIMIT_MINUTES {
+        return Err(vec![Diagnostic::error(
+            None,
+            format!("Лимит времени: от 1 до {MAX_LIMIT_MINUTES} минут"),
+        )]);
+    }
+    if let Some(extra) = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "program_each")
+        .nth(1)
+    {
+        return Err(vec![Diagnostic::error(
+            Some(&extra.id),
+            "В сценарии поддерживается один перебор программ",
+        )]);
     }
     if graph.nodes.len() > MAX_NODES {
-        return Err(Error::bad(format!(
-            "В одном сценарии пока не больше {MAX_NODES} нод"
-        )));
+        return Err(vec![Diagnostic::error(
+            None,
+            format!("В одном сценарии пока не больше {MAX_NODES} нод"),
+        )]);
     }
     let mut index: HashMap<&str, &Node> = HashMap::new();
+    let mut issues: Vec<Diagnostic> = Vec::new();
     for node in &graph.nodes {
         if node.id.trim().is_empty() {
-            return Err(Error::bad("У ноды пустой идентификатор"));
+            issues.push(Diagnostic::error(None, "У ноды пустой идентификатор"));
+            continue;
+        }
+        if !is_valid_node_id(&node.id) {
+            issues.push(Diagnostic::error(
+                Some(&node.id),
+                format!(
+                    "Идентификатор ноды «{}» должен содержать только латиницу, цифры, - и _ (до 64 знаков)",
+                    node.id
+                ),
+            ));
+            continue;
         }
         if !KINDS.contains(&node.kind.as_str()) {
-            return Err(Error::bad(format!(
-                "Неизвестная нода сценария: {}",
-                node.kind
-            )));
+            issues.push(Diagnostic::error(
+                Some(&node.id),
+                format!("Неизвестная нода сценария: {}", node.kind),
+            ));
+            continue;
         }
-        validate_node(node)?;
+        if let Err(error) = validate_node(node) {
+            issues.push(Diagnostic::error(Some(&node.id), error.1));
+        }
         if index.insert(node.id.as_str(), node).is_some() {
-            return Err(Error::bad("Идентификаторы нод повторяются"));
+            issues.push(Diagnostic::error(
+                Some(&node.id),
+                "Идентификаторы нод повторяются",
+            ));
         }
+    }
+    if !issues.is_empty() {
+        return Err(issues);
     }
     let mut outgoing: HashMap<&str, Vec<&Edge>> = HashMap::new();
     let mut incoming: HashMap<&str, &str> = HashMap::new();
     for edge in &graph.edges {
-        let from = index
-            .get(edge.from.as_str())
-            .ok_or_else(|| Error::bad("Связь ссылается на несуществующую ноду"))?;
+        let Some(from) = index.get(edge.from.as_str()) else {
+            return Err(vec![Diagnostic::error(
+                None,
+                "Связь ссылается на несуществующую ноду",
+            )]);
+        };
         if !index.contains_key(edge.to.as_str()) {
-            return Err(Error::bad("Связь ссылается на несуществующую ноду"));
+            return Err(vec![Diagnostic::error(
+                Some(&edge.from),
+                "Связь ссылается на несуществующую ноду",
+            )]);
         }
         if edge.from == edge.to {
-            return Err(Error::bad("Нода не может ссылаться на саму себя"));
+            return Err(vec![Diagnostic::error(
+                Some(&edge.from),
+                "Нода не может ссылаться на саму себя",
+            )]);
         }
         let ports = node_ports(from);
         match (&ports, edge.port.as_deref()) {
             (None, Some(_)) => {
-                return Err(Error::bad("Порт выхода бывает только у «Условия» и «Развилки»"));
+                return Err(vec![Diagnostic::error(
+                    Some(&edge.from),
+                    "У этой ноды нет именованного выхода",
+                )]);
             }
             (Some(ports), _) if ports.is_empty() => {
-                return Err(Error::bad(format!("После «{}» цепочка не продолжается", node_name(from))));
+                return Err(vec![Diagnostic::error(
+                    Some(&edge.from),
+                    format!("После «{}» цепочка не продолжается", node_name(from)),
+                )]);
             }
             (Some(_), None) => {
-                return Err(Error::bad(format!("У связи из «{}» выберите ветку", node_name(from))));
+                return Err(vec![Diagnostic::error(
+                    Some(&edge.from),
+                    format!("У связи из «{}» выберите ветку", node_name(from)),
+                )]);
             }
             (Some(ports), Some(port)) if !ports.contains(&port) => {
-                return Err(Error::bad(format!("У «{}» нет такой ветки", node_name(from))));
+                return Err(vec![Diagnostic::error(
+                    Some(&edge.from),
+                    format!("У «{}» нет такой ветки", node_name(from)),
+                )]);
             }
             _ => {}
         }
         let exits = outgoing.entry(edge.from.as_str()).or_default();
         if ports.is_some() {
             if exits.iter().any(|done| done.port == edge.port) {
-                return Err(Error::bad(format!("У «{}» этот выход уже подключён", node_name(from))));
+                return Err(vec![Diagnostic::error(
+                    Some(&edge.from),
+                    format!("У «{}» этот выход уже подключён", node_name(from)),
+                )]);
             }
         } else if !exits.is_empty() {
-            return Err(Error::bad(
+            return Err(vec![Diagnostic::error(
+                Some(&edge.from),
                 "Из одной ноды можно вести только одну связь — ветвление делает «Условие»",
-            ));
+            )]);
         }
         exits.push(edge);
         if incoming
             .insert(edge.to.as_str(), edge.from.as_str())
             .is_some()
         {
-            return Err(Error::bad("К ноде можно подключить только один вход"));
+            return Err(vec![Diagnostic::error(
+                Some(&edge.to),
+                "К ноде можно подключить только один вход",
+            )]);
         }
     }
     for node in &graph.nodes {
-        if node.kind == "program_each" && !outgoing.contains_key(node.id.as_str()) {
-            return Err(Error::bad("Подключите действия после перебора программ"));
+        if node.kind == "program_each" {
+            let exits = outgoing.get(node.id.as_str());
+            if program_branch(node).is_some() {
+                let has_program = exits.is_some_and(|exits| {
+                    exits
+                        .iter()
+                        .any(|edge| edge.port.as_deref() == Some("program"))
+                });
+                if !has_program {
+                    issues.push(Diagnostic::error(
+                        Some(&node.id),
+                        "Подключите основную ветку «программа» после перебора программ",
+                    ));
+                }
+            } else if exits.is_none() {
+                issues.push(Diagnostic::error(
+                    Some(&node.id),
+                    "Подключите действия после перебора программ",
+                ));
+            }
         }
-        if matches!(node.kind.as_str(), "condition" | "switch") && !outgoing.contains_key(node.id.as_str()) {
-            return Err(Error::bad(format!(
-                "У «{}» не подключён ни один выход",
-                node_name(node)
-            )));
+        if matches!(node.kind.as_str(), "condition" | "switch")
+            && !outgoing.contains_key(node.id.as_str())
+        {
+            issues.push(Diagnostic::error(
+                Some(&node.id),
+                format!("У «{}» не подключён ни один выход", node_name(node)),
+            ));
         }
+    }
+    if !issues.is_empty() {
+        return Err(issues);
     }
     let mut starts = graph
         .nodes
         .iter()
         .filter(|node| !incoming.contains_key(node.id.as_str()));
-    let start = starts
-        .next()
-        .ok_or_else(|| Error::bad("В сценарии все ноды замкнуты в цикл"))?;
-    if starts.next().is_some() {
-        return Err(Error::bad("В цепочке должен быть ровно одна первая нода"));
+    let Some(start) = starts.next() else {
+        return Err(vec![Diagnostic::error(
+            None,
+            "В сценарии все ноды замкнуты в цикл",
+        )]);
+    };
+    if let Some(extra) = starts.next() {
+        return Err(vec![Diagnostic::error(
+            Some(&extra.id),
+            "В цепочке должна быть ровно одна первая нода",
+        )]);
     }
     if start.kind != "source" {
-        return Err(Error::bad("Сценарий должен начинаться с источника"));
+        return Err(vec![Diagnostic::error(
+            Some(&start.id),
+            "Сценарий должен начинаться с источника",
+        )]);
     }
     // Обход в глубину: у ветки true приоритет, чтобы порядок шагов читался сверху вниз.
     let mut order: Vec<Node> = Vec::new();
@@ -2240,7 +2636,10 @@ fn plan(graph: &Graph) -> Result<Plan> {
     let mut stack: Vec<&str> = vec![start.id.as_str()];
     while let Some(current) = stack.pop() {
         if !seen.insert(current) {
-            return Err(Error::bad("В сценарии есть цикл"));
+            return Err(vec![Diagnostic::error(
+                Some(current),
+                "В сценарии есть цикл",
+            )]);
         }
         order.push(index[current].clone());
         let mut nexts: Vec<&str> = outgoing
@@ -2249,7 +2648,11 @@ fn plan(graph: &Graph) -> Result<Plan> {
                 let mut exits = exits.clone();
                 // Ветки идут в порядке выходов ноды: да, нет; варианты развилки, затем «иначе».
                 let ports = node_ports(index[current]).unwrap_or_default();
-                exits.sort_by_key(|edge| edge.port.as_deref().and_then(|port| ports.iter().position(|item| *item == port)));
+                exits.sort_by_key(|edge| {
+                    edge.port
+                        .as_deref()
+                        .and_then(|port| ports.iter().position(|item| *item == port))
+                });
                 exits
                     .iter()
                     .map(|edge| edge.to.as_str())
@@ -2260,19 +2663,165 @@ fn plan(graph: &Graph) -> Result<Plan> {
         stack.extend(nexts);
     }
     if order.len() != graph.nodes.len() {
-        return Err(Error::bad("В цепочке есть ноды, не связанные с первой"));
+        let orphan = graph
+            .nodes
+            .iter()
+            .find(|node| !seen.contains(node.id.as_str()))
+            .map(|node| node.id.as_str());
+        return Err(vec![Diagnostic::error(
+            orphan,
+            "В цепочке есть ноды, не связанные с первой",
+        )]);
     }
     if order.len() > graph.limits.steps.max(1) {
-        return Err(Error::bad(format!(
-            "Цепочка длиннее лимита в {} шагов",
-            graph.limits.steps
-        )));
+        return Err(vec![Diagnostic::error(
+            None,
+            format!("Цепочка длиннее лимита в {} шагов", graph.limits.steps),
+        )]);
+    }
+    // Проверяем совместимость колонок у CSV-экспортов с одинаковым статическим именем файла.
+    let mut csv_schemas: HashMap<String, Vec<String>> = HashMap::new();
+    for node in &order {
+        if node.kind != "export" || node.config["format"] != "csv" {
+            continue;
+        }
+        let raw_name = node.config["filename"].as_str().unwrap_or_default().trim();
+        if raw_name.is_empty() || raw_name.contains("{{") {
+            continue;
+        }
+        let file = safe_filename(&take_chars(raw_name, 120), "csv");
+        let cols: Vec<String> = node.config["csvColumns"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, _)| key.clone())
+            .collect();
+        if let Some(expected) = csv_schemas.get(&file) {
+            if expected != &cols {
+                issues.push(Diagnostic::error(
+                    Some(&node.id),
+                    format!("У CSV «{file}» в разных ветках должны совпадать дополнительные колонки"),
+                ));
+            }
+        } else {
+            csv_schemas.insert(file, cols);
+        }
+    }
+    if !issues.is_empty() {
+        return Err(issues);
     }
     Ok(Plan {
         order,
         edges: graph.edges.clone(),
         limits: graph.limits.clone(),
     })
+}
+
+/// Неблокирующие предупреждения по семантике цепочки (порядок нод и наличие нужных данных).
+fn collect_warnings(plan: &Plan) -> Vec<Diagnostic> {
+    #[derive(Clone, Copy)]
+    struct Scope {
+        has_program: bool,
+        in_batch: bool,
+        has_photos: bool,
+        has_sections: bool,
+    }
+    let mut warnings = Vec::new();
+    let start = plan.start();
+    let initial = Scope {
+        has_program: start.kind == "source" && start.config["from"] == "program",
+        in_batch: false,
+        has_photos: false,
+        has_sections: false,
+    };
+    let mut stack = vec![(start.id.as_str(), initial)];
+    while let Some((id, mut scope)) = stack.pop() {
+        let Some(node) = plan.node(id) else { continue };
+        match node.kind.as_str() {
+            "program_each" => {
+                scope.has_program = true;
+                scope.in_batch = true;
+                scope.has_photos = false;
+                scope.has_sections = false;
+            }
+            "program_data" => {
+                if !scope.has_program {
+                    warnings.push(Diagnostic::warning(
+                        Some(&node.id),
+                        "Ноде «Данные программы» нужна карточка: добавьте выше «Перебор программ»",
+                    ));
+                }
+                let data_scope = ProgramDataScope::from_node(node);
+                scope.has_photos |= data_scope.photos;
+                scope.has_sections |= data_scope.sections;
+            }
+            "program_write" if !scope.has_program => {
+                warnings.push(Diagnostic::warning(
+                    Some(&node.id),
+                    "Ноде записи нужна карточка: добавьте выше «Перебор программ»",
+                ));
+            }
+            "export" if node.config["format"] == "csv" && !scope.has_program => {
+                warnings.push(Diagnostic::warning(
+                    Some(&node.id),
+                    "CSV со списком программ требует карточку: добавьте выше «Перебор программ»",
+                ));
+            }
+            "condition" => {
+                if let Ok((path, _)) = condition_field(&node.config) {
+                    if path.starts_with("program.") && !scope.has_program {
+                        warnings.push(Diagnostic::warning(
+                            Some(&node.id),
+                            "Условие проверяет поля карточки, но выше нет «Перебора программ»",
+                        ));
+                    } else if path.starts_with("programDetails.photos") && !scope.has_photos {
+                        warnings.push(Diagnostic::warning(
+                            Some(&node.id),
+                            "Для проверки фото добавьте выше «Данные программы» (с загрузкой фото)",
+                        ));
+                    } else if (path.starts_with("programDetails.routes")
+                        || path.starts_with("programDetails.schedules"))
+                        && !scope.has_sections
+                    {
+                        warnings.push(Diagnostic::warning(
+                            Some(&node.id),
+                            "Для проверки маршрутов и расписаний добавьте выше «Данные программы»",
+                        ));
+                    } else if path.starts_with("programDetails.")
+                        && !scope.has_photos
+                        && !scope.has_sections
+                    {
+                        warnings.push(Diagnostic::warning(
+                            Some(&node.id),
+                            "Условие проверяет данные программы, но выше нет ноды «Данные программы»",
+                        ));
+                    }
+                }
+            }
+            "agent" if node.config["taskKind"] == "image_matches" => {
+                let images = node.config["images"]
+                    .as_str()
+                    .unwrap_or("{{ programDetails.photos }}");
+                if images.contains("programDetails.photos") && !scope.has_photos {
+                    warnings.push(Diagnostic::warning(
+                        Some(&node.id),
+                        "Сравнению изображений нужны фото: добавьте выше «Данные программы» (фото)",
+                    ));
+                }
+            }
+            "stop" if node.config["action"].as_str().unwrap_or("skip") == "skip" && !scope.in_batch => {
+                warnings.push(Diagnostic::warning(
+                    Some(&node.id),
+                    "Вне «Перебора программ» действие «Перейти к следующей программе» просто завершит прогон",
+                ));
+            }
+            _ => {}
+        }
+        for edge in plan.edges.iter().filter(|edge| edge.from == id).rev() {
+            stack.push((edge.to.as_str(), scope));
+        }
+    }
+    warnings
 }
 
 /// Варианты «Развилки» в порядке веток.
@@ -2292,6 +2841,7 @@ fn switch_cases(config: &Value) -> Vec<String> {
 /// пустой список — у ноды выходов нет («Завершить»).
 fn node_ports(node: &Node) -> Option<Vec<&'static str>> {
     match node.kind.as_str() {
+        "program_each" if program_branch(node).is_some() => Some(vec!["program", "error"]),
         "condition" => Some(vec!["true", "false"]),
         "switch" => {
             let count = switch_cases(&node.config).len().min(MAX_CASES);
@@ -2302,9 +2852,15 @@ fn node_ports(node: &Node) -> Option<Vec<&'static str>> {
     }
 }
 
+fn program_branch(node: &Node) -> Option<&'static str> {
+    (node.config["onError"] == "branch").then_some("program")
+}
+
 /// Подпись ветки для журнала: «да», «нет», вариант развилки или «иначе».
 fn port_label(node: &Node, port: &str) -> String {
     match (node.kind.as_str(), port) {
+        ("program_each", "program") => "программа".into(),
+        ("program_each", "error") => "ошибка".into(),
         ("condition", "true") => "да".into(),
         ("condition", "false") => "нет".into(),
         ("switch", DEFAULT_PORT) => "иначе".into(),
@@ -2359,7 +2915,7 @@ fn validate_node(node: &Node) -> Result<()> {
             if text("template").trim().is_empty() {
                 return Err(Error::bad(format!(
                     "У шаблона «{}» пустое содержимое",
-                    node.title
+                    node_name(node)
                 )));
             }
         }
@@ -2367,8 +2923,33 @@ fn validate_node(node: &Node) -> Result<()> {
             variable_values(&node.config)?;
         }
         "agent" => {
-            if text("agent").trim().is_empty() {
-                return Err(Error::bad("У ноды агента не выбран ACP-агент"));
+            let provider = text("agent");
+            if provider.trim().is_empty() {
+                return Err(Error::bad("У ноды агента не выбран провайдер"));
+            }
+            if !VALID_AGENTS.contains(&provider.as_str()) {
+                return Err(Error::bad(format!("Неизвестный провайдер агента: {provider}")));
+            }
+            let task = text("taskKind");
+            if !VALID_TASK_KINDS.contains(&task.as_str()) {
+                return Err(Error::bad(format!("Неизвестный тип задачи агента: {task}")));
+            }
+            if task == "image_matches" {
+                if node
+                    .config
+                    .get("images")
+                    .is_some_and(|value| value.as_str().is_none_or(|raw| raw.trim().is_empty()))
+                {
+                    return Err(Error::bad("Укажите список изображений для сравнения"));
+                }
+                let targets = text("imageTargetIds");
+                if !targets.trim().is_empty() && !targets.contains("{{") {
+                    let parsed: Vec<u64> = serde_json::from_str(&targets)
+                        .map_err(|_| Error::bad("Ожидался JSON-массив ID целевых фото"))?;
+                    if parsed.contains(&0) {
+                        return Err(Error::bad("В списке целевых фото указан неверный ID"));
+                    }
+                }
             }
         }
         "condition" => {
@@ -2392,10 +2973,45 @@ fn validate_node(node: &Node) -> Result<()> {
             return Err(Error::bad("Выберите, какие данные программы загрузить"));
         }
         "program_each" => {
-            if !["all", "excursion", "tour"].contains(&text("kind").as_str()) {
-                return Err(Error::bad("Выберите тип программ для поиска"));
+            let selection = text("selection");
+            if !matches!(selection.as_str(), "" | "names" | "ids" | "catalog") {
+                return Err(Error::bad("Выберите способ отбора программ"));
+            }
+            if !matches!(text("onError").as_str(), "" | "stop" | "branch") {
+                return Err(Error::bad("Выберите действие при ошибке карточки"));
+            }
+            if !matches!(text("published").as_str(), "" | "active" | "all") {
+                return Err(Error::bad("Выберите режим публикации программ"));
+            }
+            let kind = text("kind");
+            if selection == "ids" {
+                if !matches!(kind.as_str(), "" | "all" | "excursion" | "tour") {
+                    return Err(Error::bad("Выберите тип программ для поиска"));
+                }
+                selected_programs(&node.config)?;
+            } else {
+                if !["all", "excursion", "tour"].contains(&kind.as_str()) {
+                    return Err(Error::bad("Выберите тип программ для поиска"));
+                }
+                if selection != "catalog"
+                    && node
+                        .config
+                        .get("names")
+                        .is_some_and(|value| value.as_str().is_none_or(|raw| raw.trim().is_empty()))
+                {
+                    return Err(Error::bad("Укажите названия программ или подстановку, например {{ text }}"));
+                }
             }
             program_concurrency(&node.config)?;
+        }
+        "program_write" if node.config["operation"] == "copy_photo_source" => {
+            legacy_photo_pair(&node.config)?;
+        }
+        "program_write" if node.config["operation"] == "copy_photo_field" => {
+            copy_photo_field(&node.config)?;
+            if !matches!(text("approval").as_str(), "" | "required" | "automatic") {
+                return Err(Error::bad("Выберите режим подтверждения записи фото"));
+            }
         }
         "program_write" => {
             if !["update", "delete"].contains(&text("operation").as_str()) {
@@ -2488,6 +3104,19 @@ fn validate_node(node: &Node) -> Result<()> {
             {
                 return Err(Error::bad("Укажите до 12 дополнительных колонок CSV со строковыми шаблонами"));
             }
+            if let Some(ensure) = node.config.get("csvEnsure") {
+                let Some(text) = ensure.as_str() else {
+                    return Err(Error::bad("Поле «Создать CSV даже без строк» должно быть строкой"));
+                };
+                let lines: Vec<_> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                if lines.len() > 20 || lines.iter().any(|line| line.chars().count() > 120) {
+                    return Err(Error::bad("Укажите до 20 имён CSV не длиннее 120 знаков"));
+                }
+            }
         }
         _ => {}
     }
@@ -2543,7 +3172,7 @@ async fn engine(
         .filter(|saved| saved.expires > Instant::now())
         .map(|saved| saved.prefetch)
         .unwrap_or_else(|| ProgramPrefetch::new(&plan));
-    let deadline = Instant::now() + Duration::from_secs(plan.limits.minutes * 60);
+    let deadline = Instant::now() + Duration::from_secs(plan.limits.minutes.saturating_mul(60));
     // Продолжение после паузы нумерует шаги дальше по истории прогона.
     let mut seq = ctx
         .store
@@ -2646,8 +3275,22 @@ async fn engine(
         }
 
         let mut skip_write = false;
-        if node.kind == "program_write" && !dry && !envelope.write.as_ref().is_some_and(|write| write.approved && write.node == node.id) {
-            match prepare_program_write(node, &mut envelope).and_then(|message|
+        if node.kind == "program_write" && !automatic_photo_copy(node) && !dry && !envelope.write.as_ref().is_some_and(|write| write.approved && write.node == node.id) {
+            let prepared = if matches!(node.config["operation"].as_str(), Some("copy_photo_source" | "copy_photo_field")) {
+                tokio::select! {
+                    outcome = tokio::time::timeout_at(deadline, prepare_photo_source_copy(&ctx, node, &mut envelope)) => {
+                        outcome.unwrap_or_else(|_| Err(Error::bad("Сравнение фото превысило лимит времени сценария")))
+                    }
+                    () = handle.wait_until_cancelled() => {
+                        let _ = step_finish(&ctx, &run_id, seq, "skipped", &json!({}), None);
+                        status = "cancelled";
+                        break;
+                    }
+                }
+            } else {
+                prepare_program_write(node, &mut envelope)
+            };
+            match prepared.and_then(|message|
                 message.map(|message| pause_message(&ctx, &run_id, node, seq, &envelope, Some(&node.id), &message)).transpose()) {
                 Ok(Some(())) => {
                     status = "waiting";
@@ -2665,7 +3308,7 @@ async fn engine(
 
         let limit = match node.kind.as_str() {
             "agent" => AGENT_TIMEOUT,
-            "program_audit" => Duration::from_secs(plan.limits.minutes * 60),
+            "program_audit" => Duration::from_secs(plan.limits.minutes.saturating_mul(60)),
             "source" | "program_each" | "program_data" => CMS_STEP_TIMEOUT,
             _ => STEP_TIMEOUT,
         };
@@ -2677,15 +3320,10 @@ async fn engine(
             if node.kind == "program_write" {
                 // The admin API request and readback own their deadlines and record the resulting audit.
                 Ok(step.await)
-            } else if node.kind == "program_audit" {
-                let cancelled = async {
-                    while !handle.cancel.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                };
+            } else if node.kind == "program_audit" || (node.kind == "agent" && node.config["taskKind"] == "image_matches") {
                 tokio::select! {
-                    outcome = tokio::time::timeout_at(deadline, step) => outcome,
-                    () = cancelled => {
+                    outcome = tokio::time::timeout_at(deadline.min(Instant::now() + limit), step) => outcome,
+                    () = handle.wait_until_cancelled() => {
                         let _ = step_finish(&ctx, &run_id, seq, "skipped", &json!({}), None);
                         status = "cancelled";
                         break;
@@ -2727,6 +3365,11 @@ async fn engine(
             }
             Ok(Err(error)) => {
                 let _ = step_finish(&ctx, &run_id, seq, "error", &json!({}), Some(&error.1));
+                if let Some(next) = program_error(&plan, node, &mut envelope, &error.1) {
+                    persist_progress(&ctx, &run_id, &next, &envelope);
+                    current = Some(next);
+                    continue;
+                }
                 status = "error";
                 failure = Some(error.1);
                 break;
@@ -2742,6 +3385,13 @@ async fn engine(
                     }
                 };
                 let _ = step_finish(&ctx, &run_id, seq, "error", &json!({}), Some(message));
+                if Instant::now() < deadline
+                    && let Some(next) = program_error(&plan, node, &mut envelope, message)
+                {
+                    persist_progress(&ctx, &run_id, &next, &envelope);
+                    current = Some(next);
+                    continue;
+                }
                 status = "error";
                 failure = Some(message.into());
                 break;
@@ -2827,7 +3477,10 @@ async fn execute(
     }
     match node.kind.as_str() {
         "source" => source(ctx, &node.config, envelope, prefetch).await?,
-        "program_each" => each_program(ctx, node, envelope, dry, prefetch).await?,
+        "program_each" => {
+            each_program(ctx, node, envelope, dry, prefetch).await?;
+            return Ok(program_branch(node));
+        }
         "program_data" => {
             let prefetched = prefetch.details().await;
             read_program_details(ctx, envelope, ProgramDataScope::from_node(node), prefetched).await?;
@@ -2836,6 +3489,7 @@ async fn execute(
             let fetched = prefetch.page().await;
             program_audit(ctx, run_id, node, envelope, dry, fetched).await?
         }
+        "program_write" if automatic_photo_copy(node) => write_photo_fields_automatically(ctx, node, envelope, dry).await?,
         "program_write" => apply_program_write(ctx, envelope, dry).await?,
         "template" => template(&node.config, envelope)?,
         "variables" => set_variables(&node.config, envelope)?,
@@ -2879,6 +3533,12 @@ async fn ensure_site_url(ctx: &Ctx, envelope: &mut Envelope) -> Result<()> {
 async fn source(ctx: &Ctx, config: &Value, envelope: &mut Envelope, prefetch: &mut ProgramPrefetch) -> Result<()> {
     match config["from"].as_str().unwrap_or("cms") {
         "cms" => {
+            if !prefetch.load_catalog {
+                envelope.text.clear();
+                envelope.meta = json!({"kind":"cms"});
+                push_log(envelope, "Админка: каталог не требуется для выбора по ID".into());
+                return Ok(());
+            }
             let catalog = program_catalog(ctx, &["excursion","tour"]).await?;
             let rows: Vec<_> = catalog.iter().map(|entry| json!({"name":entry.name,"id":entry.target.id,"kind":entry.target.kind})).collect();
             envelope.text = serde_json::to_string(&rows).map_err(Error::internal)?;
@@ -3096,6 +3756,17 @@ fn batch_next(envelope: &Envelope) -> Option<String> {
     envelope.batch.as_ref().filter(|batch| !batch.pending.is_empty()).map(|batch| batch.node.clone())
 }
 
+fn program_error(plan: &Plan, node: &Node, envelope: &mut Envelope, message: &str) -> Option<String> {
+    let batch = envelope.batch.as_ref()?;
+    if node.kind == "export" || envelope.vars.contains_key("programError") || envelope.meta["programId"].is_null() {
+        return None;
+    }
+    let next = plan.next_id(&batch.node, Some("error"))?;
+    envelope.vars.insert("programError".into(), message.into());
+    push_log(envelope, format!("Карточка пропущена: {message}"));
+    Some(next)
+}
+
 fn response_json(text: &str) -> &str {
     let text = text.trim();
     text.strip_prefix("```json").or_else(|| text.strip_prefix("```"))
@@ -3125,9 +3796,40 @@ async fn program_catalog(ctx: &Ctx, kinds: &[&str]) -> Result<ProgramCatalog> {
     Ok(catalog)
 }
 
+fn selected_programs(config: &Value) -> Result<Vec<SelectedProgram>> {
+    let raw = config["programIds"].as_str().unwrap_or_default();
+    let programs: Vec<SelectedProgram> = serde_json::from_str(raw)
+        .map_err(|_| Error::bad("Укажите JSON-список программ с полями kind и id"))?;
+    let mut keys = HashSet::new();
+    if programs.is_empty() || programs.iter().any(|entry| {
+        !matches!(entry.target.kind.as_str(), "excursion" | "tour") || entry.target.id == 0
+            || !keys.insert((&entry.target.kind, entry.target.id))
+            || entry.photo_ids.as_ref().is_some_and(|ids| ids.contains(&0))
+    }) {
+        return Err(Error::bad("В списке программ есть неверные или повторяющиеся ID либо список пуст"));
+    }
+    Ok(programs)
+}
+
 async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool, prefetch: &mut ProgramPrefetch) -> Result<()> {
+    let by_id = node.config["selection"] == "ids";
+    let selected = if by_id && prefetch.selected_photos.is_none() {
+        let selected = selected_programs(&node.config)?;
+        prefetch.selected_photos = Some(selected.iter().filter_map(|entry|
+            Some(((entry.target.kind.clone(), entry.target.id), entry.photo_ids.clone()?))).collect());
+        Some(selected)
+    } else {
+        None
+    };
     let mut batch = if let Some(batch) = envelope.batch.take().filter(|batch| batch.node == node.id) {
         batch
+    } else if by_id {
+        let selected = match selected {
+            Some(selected) => selected,
+            None => selected_programs(&node.config)?,
+        };
+        let pending = selected.into_iter().map(|entry| entry.target).collect();
+        Box::new(ProgramBatch {node:node.id.clone(),pending,seed:batch_seed(envelope)})
     } else {
         let kinds: &[&str] = match node.config["kind"].as_str() {
             Some("excursion") => &["excursion"],
@@ -3205,9 +3907,13 @@ async fn each_program(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool
     *envelope = batch.seed.clone();
     envelope.files = files;
     envelope.log = log;
-    let data = prefetch.card(&ctx.cms, &target, &batch.pending).await?;
-    set_program(&target, envelope, data);
+    envelope.meta = json!({"kind":target.kind,"programId":target.id});
     envelope.batch = Some(batch);
+    if let Some(ids) = prefetch.selected_photos.as_ref().and_then(|photos| photos.get(&(target.kind.clone(), target.id))) {
+        envelope.vars.insert("programPhotoIds".into(), serde_json::to_string(ids).map_err(Error::internal)?);
+    }
+    let data = prefetch.card(&ctx.cms, &target, &envelope.batch.as_ref().unwrap().pending).await?;
+    set_program(&target, envelope, data);
     Ok(())
 }
 
@@ -3263,8 +3969,411 @@ fn prepare_program_write(node: &Node, envelope: &mut Envelope) -> Result<Option<
         })).collect();
         (format!("Обновить карточку «{title}» ({kind}/{id})?\n{}", serde_json::to_string_pretty(&diff).unwrap_or_default()), Some(changes))
     };
-    envelope.write = Some(ProgramWrite {node:node.id.clone(),target:ProgramRef {kind:kind.into(),id},base,changes,approved:false});
+    envelope.write = Some(ProgramWrite {node:node.id.clone(),target:ProgramRef {kind:kind.into(),id},base,changes,approved:false,photo_source:None,photo_sources:vec![]});
     Ok(Some(message))
+}
+
+fn legacy_photo_pair(config: &Value) -> Result<Option<(u64, u64)>> {
+    if config["sourcePhotoId"].is_null() && config["targetPhotoId"].is_null() {
+        return Ok(None);
+    }
+    let source = config["sourcePhotoId"].as_u64().unwrap_or_default();
+    let target = config["targetPhotoId"].as_u64().unwrap_or_default();
+    if source == 0 || target == 0 || source == target {
+        return Err(Error::bad("Укажите два разных ID фотографий"));
+    }
+    Ok(Some((source, target)))
+}
+
+fn ensure_photo_pair(card: &Value, source: u64, target: u64) -> Result<()> {
+    let rows = card["photosId"].as_array().or_else(|| card["photos"].as_array());
+    let contains = |id| rows.is_some_and(|photos| photos.iter().any(|photo| {
+        crate::cms::id_value(photo).or_else(|| crate::cms::id_value(&photo["id"])) == Some(id)
+    }));
+    if !contains(source) || !contains(target) {
+        return Err(Error::bad(format!("Фото №{source} и №{target} должны быть прикреплены к одной программе")));
+    }
+    Ok(())
+}
+
+fn photo_metadata<'a>(photo: &'a Value, field: &str) -> &'a str {
+    photo["meta"][field].as_str().unwrap_or_default()
+}
+
+fn copy_photo_field(config: &Value) -> Result<&str> {
+    let field = config["photoField"].as_str().unwrap_or(COPY_PHOTO_FIELDS[0].0);
+    COPY_PHOTO_FIELDS.iter().any(|(key, _)| *key == field).then_some(field)
+        .ok_or_else(|| Error::bad("Выберите поле фото для переноса"))
+}
+
+fn photo_field_label(field: &str) -> &str {
+    COPY_PHOTO_FIELDS.iter().find(|(key, _)| *key == field).map_or(field, |(_, label)| *label)
+}
+
+fn automatic_photo_copy(node: &Node) -> bool {
+    node.config["operation"] == "copy_photo_field" && node.config["approval"] == "automatic"
+}
+
+async fn write_photo_fields_automatically(ctx: &Ctx, node: &Node, envelope: &mut Envelope, dry: bool) -> Result<()> {
+    let updated = if dry {
+        envelope.text = "Запись пропущена в холостом прогоне.".into();
+        vec![]
+    } else if prepare_photo_source_copy(ctx, node, envelope).await?.is_some() {
+        let write = envelope.write.take().ok_or_else(|| Error::bad("Нет подготовленных изменений фото"))?;
+        let report = copy_photo_sources(ctx, &write.target, &write.photo_sources).await?;
+        envelope.text = report.messages.join("\n");
+        report.updated
+    } else {
+        vec![]
+    };
+    envelope.vars.insert("photoWriteStatus".into(), if updated.is_empty() { "Без изменений" } else { "Изменено" }.into());
+    envelope.vars.insert("photoWriteIds".into(), serde_json::to_string(&updated).map_err(Error::internal)?);
+    push_log(envelope, envelope.text.clone());
+    Ok(())
+}
+
+async fn prepare_photo_source_copy(ctx: &Ctx, node: &Node, envelope: &mut Envelope) -> Result<Option<String>> {
+    let kind = envelope.meta["kind"].as_str().filter(|kind| ["tour", "excursion"].contains(kind))
+        .ok_or_else(|| Error::bad("Сначала загрузите программу админки"))?;
+    let id = envelope.meta["programId"].as_u64()
+        .ok_or_else(|| Error::bad("У карточки админки нет ID"))?;
+    let program = ProgramRef { kind: kind.into(), id };
+    let title = envelope.program["name"].as_str().unwrap_or_default();
+    let mut notes = Vec::new();
+    let field = copy_photo_field(&node.config)?;
+    let field_label = photo_field_label(field);
+    let matches: Vec<ImageMatch> = if node.config["operation"] == "copy_photo_field" {
+        let template = node.config["matches"].as_str().unwrap_or("{{ vars.imageMatches }}");
+        serde_json::from_str(response_json(&render(template, &Fields(envelope))))
+            .map_err(|_| Error::bad("Ожидался JSON-список пар фото с полями from и to"))?
+    } else if let Some((from, to)) = legacy_photo_pair(&node.config)? {
+        vec![ImageMatch { from, to, source_image: None, target_image: None }]
+    } else {
+        let details;
+        let photos = if let Some(photos) = envelope.program_details["photos"].as_array() {
+            photos
+        } else {
+            details = ctx.cms.scenario_program_details(kind, &envelope.program, true, false).await?;
+            details.get("photos").and_then(Value::as_array)
+                .ok_or_else(|| Error::upstream("Админка не вернула список фото"))?
+        };
+        match_images(ctx, &node.config, photos, "meta.sourcePublic", None, &mut notes).await?
+    };
+    let mut candidates = BTreeMap::<u64, Vec<ImageMatch>>::new();
+    let mut seen = HashSet::new();
+    for pair in matches {
+        if pair.from == pair.to {
+            return Err(Error::bad("В паре должны быть разные фотографии"));
+        }
+        ensure_photo_pair(&envelope.program, pair.from, pair.to)?;
+        if seen.insert((pair.from, pair.to)) {
+            candidates.entry(pair.to).or_default().push(pair);
+        }
+    }
+
+    let mut message = format!("Заполнить поле «{field_label}» у фото в карточке «{title}» ({kind}/{id})?");
+    let mut changes = Vec::new();
+    for (to, pairs) in candidates {
+        let target = ctx.cms.photo(to).await?;
+        if !photo_metadata(&target, field).trim().is_empty() {
+            notes.push(format!("У фото №{to} поле «{field_label}» уже заполнено."));
+            continue;
+        }
+        let mut photo_sources = Vec::new();
+        for pair in pairs {
+            let source = ctx.cms.photo(pair.from).await?;
+            if pair.source_image.as_deref().is_some_and(|path| path != photo_file(&source))
+                || pair.target_image.as_deref().is_some_and(|path| path != photo_file(&target))
+            {
+                return Err(Error::conflict("Фото изменились после сравнения. Запустите сценарий заново"));
+            }
+            if !photo_metadata(&source, field).trim().is_empty() {
+                photo_sources.push(source);
+            }
+        }
+        let Some(source) = photo_sources.first() else {
+            notes.push(format!("Для фото №{to} нет пары с заполненным полем «{field_label}»."));
+            continue;
+        };
+        if photo_sources.iter().any(|candidate| photo_metadata(candidate, field).trim() != photo_metadata(source, field).trim()) {
+            notes.push(format!("У совпадений для фото №{to} разные значения поля «{field_label}». Нужна ручная проверка."));
+            continue;
+        }
+        let (proposal, source_url, target_url) = photo_source_proposal(&ctx.cms, source, &target, field)?;
+        message.push_str(&format!(
+            "\n\nФото №{} → №{to}\nЗначение поля: {}\nИсходное фото: {source_url}\nЦелевое фото: {target_url}",
+            proposal.pair.from, proposal.value
+        ));
+        changes.push(proposal);
+    }
+    if changes.is_empty() {
+        let message = if notes.is_empty() { "Нет пар для заполнения поля фото.".into() } else { notes.join("\n") };
+        envelope.text = message.clone();
+        push_log(envelope, message);
+        return Ok(None);
+    }
+    if !notes.is_empty() {
+        message.push_str("\n\n");
+        message.push_str(&notes.join("\n"));
+    }
+    envelope.write = Some(ProgramWrite {
+        node: node.id.clone(),
+        target: program,
+        base: Map::new(),
+        changes: None,
+        photo_source: None,
+        photo_sources: changes,
+        approved: false,
+    });
+    Ok(Some(message))
+}
+
+fn photo_source_proposal(
+    cms: &Cms, source: &Value, target: &Value, field: &str,
+) -> Result<(PendingPhotoSource, reqwest::Url, reqwest::Url)> {
+    let file = |photo: &Value| -> Result<_> {
+        let id = crate::cms::id_value(&photo["id"]).ok_or_else(|| Error::bad("У фото отсутствует ID"))?;
+        let path = photo_file(photo);
+        let url = ["src", "srcBig", "srcSmall"].iter()
+            .find_map(|field| cms.photo_link(photo[field].as_str()?))
+            .ok_or_else(|| Error::bad(format!("У фото №{id} отсутствует ссылка на изображение")))?;
+        Ok((id, path.to_owned(), url))
+    };
+    let (from, source_image, source_url) = file(source)?;
+    let (to, target_image, target_url) = file(target)?;
+    let proposal = PendingPhotoSource {
+        pair: PhotoSourceCopy { from, to, source_image },
+        target_image,
+        previous_source: photo_metadata(target, field).into(),
+        value: photo_metadata(source, field).into(),
+        field: field.into(),
+    };
+    Ok((proposal, source_url, target_url))
+}
+
+fn photo_file(photo: &Value) -> &str {
+    ["src", "srcBig", "srcSmall"].iter()
+        .filter_map(|field| photo[field].as_str())
+        .find(|path| !path.trim().is_empty())
+        .unwrap_or_default()
+}
+
+async fn agent_image_matches(ctx: &Ctx, config: &Value, envelope: &mut Envelope, dry: bool) -> Result<()> {
+    let mut notes = Vec::new();
+    let matches = if dry {
+        vec![]
+    } else {
+        let template = config["images"].as_str().unwrap_or("{{ programDetails.photos }}");
+        let images: Vec<Value> = serde_json::from_str(response_json(&render(template, &Fields(envelope))))
+            .map_err(|_| Error::bad("Ожидался JSON-список изображений. Для фото программы добавьте ноду «Данные программы»."))?;
+        let group_by = config["imageGroupBy"].as_str().unwrap_or_default().trim();
+        let ids = render(config["imageTargetIds"].as_str().unwrap_or_default(), &Fields(envelope));
+        let target_ids = if ids.trim().is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&ids).map_err(|_| Error::bad("Ожидался JSON-массив ID целевых фото"))?)
+        };
+        match_images(ctx, config, &images, group_by, target_ids.as_ref(), &mut notes).await?
+    };
+    let count = matches.len();
+    envelope.vars.insert("imageMatches".into(), serde_json::to_string(&matches).map_err(Error::internal)?);
+    let summary = if dry { "Сравнение изображений пропущено в холостом прогоне.".into() }
+        else { format!("Найдено пар изображений: {count}.") };
+    envelope.text = std::iter::once(summary).chain(notes).collect::<Vec<_>>().join("\n");
+    push_log(envelope, envelope.text.clone());
+    Ok(())
+}
+
+async fn match_images(
+    ctx: &Ctx, config: &Value, photos: &[Value], group_by: &str,
+    target_ids: Option<&HashSet<u64>>, notes: &mut Vec<String>,
+) -> Result<Vec<ImageMatch>> {
+    let ids: HashSet<_> = photos.iter().map(|photo| crate::cms::id_value(&photo["id"]).filter(|id| *id != 0))
+        .collect();
+    if ids.contains(&None) {
+        return Err(Error::bad("У каждого изображения должен быть числовой id"));
+    }
+    let is_candidate = |photo: &Value| {
+        !group_by.is_empty() && walk(photo, group_by)
+            .is_some_and(|value| !value.is_null() && value.as_str().is_none_or(|text| !text.trim().is_empty()))
+    };
+    let is_target = |photo: &Value| !is_candidate(photo) && target_ids.is_none_or(|ids|
+        crate::cms::id_value(&photo["id"]).is_some_and(|id| ids.contains(&id)));
+    if ids.len() < 2 || !photos.iter().any(is_target) || (!group_by.is_empty() && !photos.iter().any(is_candidate)) {
+        notes.push("В списке нет двух изображений для сравнения по выбранным условиям.".into());
+        return Ok(vec![]);
+    }
+
+    let agent = config["agent"].as_str().filter(|name| !name.trim().is_empty())
+        .unwrap_or(crate::apiprov::AGENT_ID);
+    let model = config["model"].as_str().filter(|name| !name.trim().is_empty())
+        .or((agent == crate::apiprov::AGENT_ID).then_some(photo_review::PHOTO_MODEL));
+    let selection = Selection { agent: agent.into(), model: model.map(str::to_owned) };
+    let client = photo_review::preview_client();
+    let images: Vec<_> = photos.iter().filter(|photo| group_by.is_empty() || is_candidate(photo) || is_target(photo)).cloned().collect();
+    let mut previews = stream::iter(images).map(|photo| {
+        let client = &client;
+        async move {
+            let id = crate::cms::id_value(&photo["id"]).unwrap_or_default();
+            let mut tried = HashSet::new();
+            for url in ["src", "srcBig", "srcSmall"].iter()
+                .filter_map(|field| ctx.cms.photo_link(photo[field].as_str()?))
+            {
+                if tried.insert(url.clone())
+                    && let Ok(preview) = photo_review::matching_preview(client, url).await
+                {
+                    return (id, photo, Some(preview));
+                }
+            }
+            (id, photo, None)
+        }
+    }).buffered(4);
+    let mut photos = BTreeMap::new();
+    let mut unreadable = Vec::new();
+    while let Some((id, photo, preview)) = previews.next().await {
+        match preview {
+            Some(preview) if id > 0 => {
+                photos.insert(id, (photo, preview));
+            }
+            _ => unreadable.push(id.to_string()),
+        }
+    }
+    if !unreadable.is_empty() {
+        notes.push(format!("Не открылись фото №{}.", unreadable.join(", ")));
+    }
+
+    let mut matches = Vec::new();
+    for (&target_id, (target, (image, fingerprint))) in photos.iter().filter(|(_, (photo, _))| is_target(photo)) {
+        let (likely, remaining): (Vec<_>, Vec<_>) = photos.iter()
+            .filter(|(id, (photo, _))| if group_by.is_empty() { **id < target_id } else { is_candidate(photo) })
+            .partition(|(_, (_, (_, candidate)))| fingerprint.matches_with_overlay(candidate));
+        if likely.is_empty() && remaining.is_empty() {
+            continue;
+        }
+        let mut matched = Vec::new();
+        let mut incomplete = false;
+        for candidates in [likely, remaining] {
+            for batch in candidates.chunks(photo_review::PHOTO_LIMIT - 1) {
+                let selected = if batch.len() == 1 {
+                    None
+                } else {
+                    let images: Vec<_> = std::iter::once(image.clone())
+                        .chain(batch.iter().map(|(_, (_, (preview, _)))| preview.clone())).collect();
+                    let positions = select_photo_positions(&ctx.agents, &selection, &images).await?;
+                    if positions.is_none() {
+                        notes.push(format!("Для фото №{target_id} модель вернула некорректный список. Перепроверяем кадры попарно."));
+                    }
+                    positions
+                };
+                for (index, (id, (_, (preview, _)))) in batch.iter().enumerate() {
+                    if selected.as_ref().is_some_and(|positions| !positions.contains(&(index + 2))) {
+                        continue;
+                    }
+                    match confirms_same_photo(&ctx.agents, &selection, image, preview).await? {
+                        Some(true) => matched.push(**id),
+                        Some(false) => {}
+                        None => {
+                            incomplete = true;
+                            notes.push(format!("Модель не смогла подтвердить сравнение фото №{target_id} и №{id}."));
+                        }
+                    }
+                }
+            }
+            if !matched.is_empty() {
+                break;
+            }
+        }
+        matched.sort_unstable();
+        matched.dedup();
+        if matched.is_empty() && !incomplete {
+            notes.push(format!("Для фото №{target_id} не найден тот же кадр."));
+        }
+        matches.extend(matched.into_iter().map(|id| ImageMatch {
+            from: id,
+            to: target_id,
+            source_image: Some(photo_file(&photos[&id].0).into()),
+            target_image: Some(photo_file(target).into()),
+        }));
+    }
+    Ok(matches)
+}
+
+async fn select_photo_positions(agents: &Agents, selection: &Selection, images: &[String]) -> Result<Option<HashSet<usize>>> {
+    let prompt = format!(
+        concat!(
+            "Изображение №1 — цель. Сравни его с кандидатами №2–{count} в порядке вложений. ",
+            "Выбери те же исходные кадры. Сопоставь положение деталей и перспективу. ",
+            "Допустимы обрезка, цветокоррекция и наложенный текст. Другой снимок того же места не подходит. ",
+            "Верни только JSON-массив номеров кандидатов от 2 до {count}. При сомнении пропусти кандидат. ",
+            "Если совпадений нет, верни [].",
+        ),
+        count = images.len()
+    );
+    let answer = agents.ask_vision(selection, &prompt, images, None).await?;
+    let positions = serde_json::from_str::<HashSet<usize>>(response_json(&answer)).ok();
+    Ok(positions.filter(|positions| positions.iter().all(|position| (2..=images.len()).contains(position))))
+}
+
+async fn confirms_same_photo(agents: &Agents, selection: &Selection, target: &str, candidate: &str) -> Result<Option<bool>> {
+    let prompt = concat!(
+        "Эти два изображения сделаны из одного и того же исходного кадра? ",
+        "Сравни положение конкретных деталей и перспективу. Допустимы кадрирование, цветокоррекция и текст поверх фото. ",
+        "Если это другой кадр или есть сомнения, ответь false. Верни только JSON-значение true или false.",
+    );
+    let images = [target.to_owned(), candidate.to_owned()];
+    let answer = agents.ask_vision(selection, prompt, &images, None).await?;
+    if let Ok(verdict) = serde_json::from_str(response_json(&answer)) {
+        return Ok(Some(verdict));
+    }
+    let retry = format!("{prompt} Ответ должен состоять из одного слова в нижнем регистре.");
+    let answer = agents.ask_vision(selection, &retry, &images, None).await?;
+    Ok(serde_json::from_str(response_json(&answer)).ok())
+}
+
+struct PhotoWriteReport {
+    updated: Vec<u64>,
+    messages: Vec<String>,
+    failed: bool,
+}
+
+async fn copy_photo_sources(ctx: &Ctx, program: &ProgramRef, copies: &[PendingPhotoSource]) -> Result<PhotoWriteReport> {
+    let card = ctx.cms.scenario_program(&program.kind, program.id, false).await?;
+    let mut updated = Vec::new();
+    let mut messages = Vec::new();
+    let mut errors = Vec::new();
+    for copy in copies {
+        let PhotoSourceCopy { from, to, ref source_image } = copy.pair;
+        let result = async {
+            ensure_photo_pair(&card["entity"], from, to)?;
+            let (source, target) = tokio::try_join!(ctx.cms.photo(from), ctx.cms.photo(to))?;
+            if photo_file(&source) != source_image || photo_metadata(&source, &copy.field) != copy.value
+                || photo_file(&target) != copy.target_image
+            {
+                return Err(Error::conflict("Фото или исходная подпись изменились. Запустите проверку заново"));
+            }
+            if photo_metadata(&target, &copy.field) == copy.value {
+                return Ok(false);
+            }
+            if photo_metadata(&target, &copy.field) != copy.previous_source {
+                return Err(Error::conflict("У целевого фото изменилось значение поля"));
+            }
+            let base = target.as_object().cloned().ok_or_else(|| Error::bad("Нет снимка целевого фото"))?;
+            let changes = Map::from_iter([("meta".into(), json!({(&copy.field):copy.value}))]);
+            ctx.cms.update_photo(&ctx.store, to, Update { base, changes }).await?;
+            Ok(true)
+        }.await;
+        match result {
+            Ok(true) => {
+                updated.push(to);
+                messages.push(format!("Поле «{}» фото №{to} заполнено из фото №{from}", photo_field_label(&copy.field)));
+            }
+            Ok(false) => messages.push(format!("У фото №{to} значение поля уже совпадало.")),
+            Err(error) => errors.push(format!("Фото №{to} — {}", error.1)),
+        }
+    }
+    let failed = !errors.is_empty();
+    messages.extend(errors);
+    Ok(PhotoWriteReport { updated, messages, failed })
 }
 
 async fn apply_program_write(ctx: &Ctx, envelope: &mut Envelope, dry: bool) -> Result<()> {
@@ -3272,8 +4381,32 @@ async fn apply_program_write(ctx: &Ctx, envelope: &mut Envelope, dry: bool) -> R
         push_log(envelope,"Админка: запись пропущена в холостом прогоне".into());
         return Ok(());
     }
-    let write = envelope.write.take().filter(|write| write.approved)
+    let mut write = envelope.write.take().filter(|write| write.approved)
         .ok_or_else(|| Error::bad("Нет подтверждения записи в админке"))?;
+    // Старое подтверждение могло быть сохранено до появления обработки нескольких пар.
+    if let Some(pair) = write.photo_source.take() {
+        let value = write.changes.as_ref().and_then(|changes| changes.get("meta"))
+            .and_then(|meta| meta["sourcePublic"].as_str())
+            .ok_or_else(|| Error::bad("Нет подтверждённой подписи фото"))?;
+        let base = Value::Object(std::mem::take(&mut write.base));
+        write.photo_sources.push(PendingPhotoSource {
+            pair,
+            target_image: photo_file(&base).into(),
+            previous_source: photo_metadata(&base, "sourcePublic").into(),
+            value: value.into(),
+            field: default_photo_field(),
+        });
+    }
+    if !write.photo_sources.is_empty() {
+        let report = copy_photo_sources(ctx, &write.target, &write.photo_sources).await?;
+        let message = report.messages.join("\n");
+        if report.failed {
+            return Err(Error::conflict(message));
+        }
+        envelope.text = message.clone();
+        push_log(envelope, message);
+        return Ok(());
+    }
     let ProgramRef {kind,id} = write.target;
     let result = if let Some(changes) = write.changes {
         envelope.program = ctx.cms.update_program_checked(&ctx.store, &kind, id, Update {base:write.base,changes}).await?;
@@ -3405,6 +4538,9 @@ async fn agent(
     envelope: &mut Envelope,
     dry: bool,
 ) -> Result<()> {
+    if task == "image_matches" {
+        return agent_image_matches(ctx, config, envelope, dry).await;
+    }
     let provider = config["agent"].as_str().unwrap_or("codex");
     let (instruction, context) = agent_input(config, envelope);
     if dry {
@@ -3869,6 +5005,15 @@ fn export(
     };
     let mut filename = safe_filename(&title, format);
     if format == "csv" {
+        if !dry {
+            let names = render(config["csvEnsure"].as_str().unwrap_or_default(), &Fields(envelope));
+            for name in names.lines().map(str::trim).filter(|name| !name.is_empty()) {
+                let expected = safe_filename(&take_chars(name, 120), "csv");
+                if !envelope.files.iter().any(|file| file["runId"] == run_id && file["name"] == expected) {
+                    write_program_csv(&ctx.data, run_id, &expected, &config["csvColumns"], None, &mut envelope.files)?;
+                }
+            }
+        }
         return export_program_csv(&ctx.data, run_id, &filename, &config["csvColumns"], envelope, dry);
     }
     let body = match format {
@@ -3937,23 +5082,34 @@ fn export_program_csv(data: &Path, run_id: &str, filename: &str, columns: &Value
     let price = envelope.program["priceFrom"].as_f64()
         .or_else(|| envelope.program["priceFrom"].as_str().and_then(condition_number))
         .map(|price| price.to_string()).unwrap_or_default();
+    let mut row = format!("{kind},{id},{},{price}", csv_cell(name));
+    for (_, value) in columns.as_object().into_iter().flatten() {
+        row.push(',');
+        row.push_str(&csv_cell(&render(value.as_str().unwrap_or_default(), &Fields(envelope))));
+    }
+    row.push_str("\r\n");
+    write_program_csv(data, run_id, filename, columns, Some(&row), &mut envelope.files)?;
+    push_log(envelope, format!("CSV: добавлена программа #{id}"));
+    Ok(())
+}
+
+fn write_program_csv(
+    data: &Path, run_id: &str, filename: &str, columns: &Value, row: Option<&str>, files: &mut Vec<Value>,
+) -> Result<()> {
     let directory = data.join("exports").join(run_id);
     std::fs::create_dir_all(&directory).map_err(Error::internal)?;
     let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true)
         .open(directory.join(filename)).map_err(Error::internal)?;
     let mut size = file.metadata().map_err(Error::internal)?.len();
     let mut header = "\u{feff}Тип,ID,Название,Цена от (₽)".to_owned();
-    let mut row = format!("{kind},{id},{},{price}", csv_cell(name));
-    for (name, value) in columns.as_object().into_iter().flatten() {
+    for (name, _) in columns.as_object().into_iter().flatten() {
         header.push(',');
         header.push_str(&csv_cell(name));
-        row.push(',');
-        row.push_str(&csv_cell(&render(value.as_str().unwrap_or_default(), &Fields(envelope))));
     }
     header.push_str("\r\n");
-    row.push_str("\r\n");
     if size == 0 {
-        row.insert_str(0, &header);
+        std::io::Write::write_all(&mut file, header.as_bytes()).map_err(Error::internal)?;
+        size += header.len() as u64;
     } else {
         use std::io::BufRead;
         let mut existing = String::new();
@@ -3962,14 +5118,15 @@ fn export_program_csv(data: &Path, run_id: &str, filename: &str, columns: &Value
             return Err(Error::bad("У CSV с одинаковым именем должны совпадать колонки"));
         }
     }
-    std::io::Write::write_all(&mut file, row.as_bytes()).map_err(Error::internal)?;
-    size += row.len() as u64;
-    if let Some(entry) = envelope.files.iter_mut().find(|entry| entry["runId"] == run_id && entry["name"] == filename) {
+    if let Some(row) = row {
+        std::io::Write::write_all(&mut file, row.as_bytes()).map_err(Error::internal)?;
+        size += row.len() as u64;
+    }
+    if let Some(entry) = files.iter_mut().find(|entry| entry["runId"] == run_id && entry["name"] == filename) {
         entry["size"] = json!(size);
     } else {
-        envelope.files.push(json!({"name":filename,"runId":run_id,"format":"csv","size":size}));
+        files.push(json!({"name":filename,"runId":run_id,"format":"csv","size":size}));
     }
-    push_log(envelope, format!("CSV: добавлена программа #{id}"));
     Ok(())
 }
 
@@ -4882,7 +6039,7 @@ mod tests {
         }
         pending.push_back(ProgramRef { kind: "excursion".into(), id: 777 });
         let mut prefetch = ProgramPrefetch {
-            concurrency: 4, scope: None, catalog: None, site_url: false, bulk_fits: true,
+            concurrency: 4, scope: None, catalog: None, load_catalog: true, selected_photos: None, site_url: false, bulk_fits: true,
             page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
         };
         let mut envelope = Envelope::default();
@@ -4910,7 +6067,7 @@ mod tests {
             *state.lock().unwrap() = BulkAdmin::default();
             let mut pending: VecDeque<ProgramRef> = (1..=12).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
             let mut prefetch = ProgramPrefetch {
-                concurrency, scope: None, catalog: None, site_url: true, bulk_fits: true,
+                concurrency, scope: None, catalog: None, load_catalog: true, selected_photos: None, site_url: true, bulk_fits: true,
                 page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
             };
             prefetch.load_bulk(&cms, &pending, &types, &mut envelope).await;
@@ -4931,7 +6088,7 @@ mod tests {
         let pending: VecDeque<ProgramRef> = (1..=3).map(|id| ProgramRef { kind: "excursion".into(), id }).collect();
         let types: HashMap<u64, u64> = (1..=3).map(|id| (id, 1)).collect();
         let mut prefetch = ProgramPrefetch {
-            concurrency: 4, scope: None, catalog: None, site_url: false, bulk_fits: true,
+            concurrency: 4, scope: None, catalog: None, load_catalog: true, selected_photos: None, site_url: false, bulk_fits: true,
             page: false, bulk: HashMap::new(), bulk_min: 5, queued: VecDeque::new(), current: None,
         };
         let mut envelope = Envelope::default();
@@ -5204,6 +6361,107 @@ mod tests {
         let sources = Scenarios::registry().as_array().unwrap().iter()
             .find(|spec| spec["type"] == "photo").unwrap()["config"][0]["options"].to_string();
         assert!(!sources.contains("pexels") && !sources.contains("unsplash"));
+    }
+
+    #[test]
+    fn built_in_templates_all_pass_validation_without_warnings() {
+        let templates = Scenarios::templates();
+        let list = templates.as_array().unwrap();
+        assert!(list.len() >= 4);
+        for item in list {
+            let name = item["name"].as_str().unwrap();
+            assert!(!name.trim().is_empty());
+            let graph = checked_graph(&item["graph"]).unwrap_or_else(|e| panic!("{name}: {}", e.1));
+            let built = plan(&graph).unwrap_or_else(|e| panic!("{name}: {}", e.1));
+            let warnings = collect_warnings(&built);
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn validates_limits_node_ids_program_each_branch_and_csv_columns() {
+        let src = node("cms", "source", json!({}));
+        // Invalid node ID with dots breaks {{ outputs.<id>.* }} templates.
+        let bad_id = node("bad.id", "stop", json!({"action": "finish"}));
+        assert!(planned(json!([src, bad_id]), json!([{"from":"cms","to":"bad.id"}])).is_err());
+
+        // Invalid limits (0 or huge minutes) are rejected.
+        let ok_end = node("end", "stop", json!({"action": "finish"}));
+        let mut g: Graph = serde_json::from_value(json!({
+            "nodes": [src, ok_end],
+            "edges": [{"from":"cms","to":"end"}],
+            "limits": {"steps": 40, "minutes": 0}
+        })).unwrap();
+        assert!(plan(&g).is_err());
+        g.limits.minutes = MAX_LIMIT_MINUTES + 1;
+        assert!(plan(&g).is_err());
+        g.limits.minutes = 30;
+        g.limits.steps = 0;
+        assert!(plan(&g).is_err());
+
+        // program_each with onError=branch requires the main `program` branch.
+        let each_branch = node("each", "program_each", json!({
+            "selection": "ids", "onError": "branch", "programIds": "[{\"kind\":\"excursion\",\"id\":1}]"
+        }));
+        let err_only = node("err", "export", json!({"format": "csv", "filename": "Ошибки"}));
+        let err = plan_detailed(&serde_json::from_value::<Graph>(graph(
+            json!([src, each_branch, err_only]),
+            json!([{"from":"cms","to":"each"},{"from":"each","to":"err","port":"error"}]),
+        )).unwrap()).err().unwrap();
+        assert_eq!(err[0].node_id.as_deref(), Some("each"));
+
+        // Static CSV exports with the same filename must have identical columns.
+        let each = node("each", "program_each", json!({"selection": "catalog", "kind": "all"}));
+        let cond = node("c", "condition", json!({"field": "program.isActive", "op": "yes"}));
+        let csv1 = node("e1", "export", json!({"format": "csv", "filename": "Общий", "csvColumns": {"А": "1"}}));
+        let csv2 = node("e2", "export", json!({"format": "csv", "filename": "Общий", "csvColumns": {"Б": "2"}}));
+        let conflict = plan_detailed(&serde_json::from_value::<Graph>(graph(
+            json!([src, each, cond, csv1, csv2]),
+            json!([
+                {"from":"cms","to":"each"},
+                {"from":"each","to":"c"},
+                {"from":"c","to":"e1","port":"true"},
+                {"from":"c","to":"e2","port":"false"}
+            ]),
+        )).unwrap()).err().unwrap();
+        assert_eq!(conflict[0].node_id.as_deref(), Some("e2"));
+    }
+
+    #[test]
+    fn semantic_warnings_detect_missing_program_and_data_nodes() {
+        let src = node("cms", "source", json!({"from": "text", "text": "x"}));
+        let data = node("data", "program_data", json!({"scope": "photos"}));
+        let skip = node("stop", "stop", json!({"action": "skip"}));
+        let built = planned(
+            json!([src, data, skip]),
+            json!([{"from":"cms","to":"data"},{"from":"data","to":"stop"}]),
+        ).unwrap();
+        let warnings = collect_warnings(&built);
+        assert!(warnings.iter().any(|w| w.node_id.as_deref() == Some("data")));
+        assert!(warnings.iter().any(|w| w.node_id.as_deref() == Some("stop")));
+    }
+
+    #[test]
+    fn source_skips_catalog_when_followed_by_program_each_ids() {
+        let src = node("cms", "source", json!({}));
+        let each = node("each", "program_each", json!({
+            "selection": "ids",
+            "programIds": "[{\"kind\":\"excursion\",\"id\":1}]"
+        }));
+        let end = node("end", "stop", json!({"action": "finish"}));
+        let built = planned(
+            json!([src, each, end]),
+            json!([{"from":"cms","to":"each"},{"from":"each","to":"end"}]),
+        ).unwrap();
+        assert!(!source_needs_catalog(&built));
+
+        // If a downstream node reads outputs.cms.text, catalog IS loaded.
+        let tpl = node("tpl", "template", json!({"target": "text", "template": "{{ outputs.cms.text }}"}));
+        let reads = planned(
+            json!([src, each, tpl]),
+            json!([{"from":"cms","to":"each"},{"from":"each","to":"tpl"}]),
+        ).unwrap();
+        assert!(source_needs_catalog(&reads));
     }
 }
 

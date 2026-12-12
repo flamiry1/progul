@@ -57,7 +57,11 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
   });
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
-    throw Object.assign(new Error(failure?.error ?? 'Что-то пошло не так. Попробуйте ещё раз.'), {status:response.status});
+    throw Object.assign(new Error(failure?.error ?? 'Что-то пошло не так. Попробуйте ещё раз.'), {
+      status: response.status,
+      nodeId: failure?.nodeId,
+      issues: failure?.issues,
+    });
   }
   if (response.status === 204 || response.status === 202) return undefined as T;
   return response.json();
