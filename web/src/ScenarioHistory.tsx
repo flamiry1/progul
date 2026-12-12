@@ -2,13 +2,13 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowRight, RefreshCw } from 'lucide-react';
 import { api, message } from './api';
 import { Empty, Notice } from './components';
-import { runLabel, stepLabel, triggerLabel, type RunSummary } from './scenarioModel';
+import { portLabel, runLabel, stepLabel, triggerLabel, type RunSummary } from './scenarioModel';
 
 const PAGE_SIZE = 20;
 type HistoryRun = RunSummary & { scenarioName: string; dry?: boolean };
 type HistoryStep = {
   seq:number; nodeId:string; kind?:string; title?:string; status:string;
-  started:string; finished?:string; error?:string; port?:string;
+  started:string; finished?:string; error?:string; port?:string; portLabel?:string;
   programId?:number; programName?:string; programKind?:string;
 };
 type Iteration = { key:number; name:string; program?:string; steps:HistoryStep[] };
@@ -179,7 +179,7 @@ function StepList({ runId, steps }: {runId:string; steps:HistoryStep[]}) {
         <span className="scenario-history-name"><strong>{step.title || step.nodeId}</strong>
           <small>{new Date(step.started).toLocaleTimeString('ru-RU')}{step.finished
             ? ' · ' + Math.max(0, (Date.parse(step.finished) - Date.parse(step.started)) / 1000).toLocaleString('ru-RU',{maximumFractionDigits:2}) + ' с' : ''}
-            {step.port ? ' · ветка «' + (step.port === 'true' ? 'да' : 'нет') + '»' : ''}</small></span>
+            {step.port ? ' · ветка «' + (step.portLabel || portLabel(step.port)) + '»' : ''}</small></span>
         <span className={'tag ' + (step.status === 'error' ? 'sand' : '')}>{stepLabel(step.status)}</span>
       </button>
       {step.error && <p className="danger scenario-history-step-error">{step.error}</p>}

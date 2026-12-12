@@ -20,7 +20,7 @@ pub(crate) const PHOTO_LIMIT: usize = 8;
 const QUERY_LIMIT: usize = 300;
 const PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 static VISION_SLOTS: Semaphore = Semaphore::const_new(4);
-const PHOTO_MODEL: &str = "openai/gpt-6.1-terra";
+pub(crate) const PHOTO_MODEL: &str = "openai/gpt-6.1-terra";
 const PHOTO_REASONING: &str = "medium";
 
 #[derive(Deserialize)]
@@ -69,6 +69,7 @@ struct Assessment {
 pub struct Fingerprint {
     hashes: [(u64, u64); 7],
     views: Vec<PhotoView>,
+    bands: [PhotoView; 3],
 }
 
 const VIEW_SIZE: usize = 16;
@@ -121,14 +122,18 @@ impl PhotoView {
                 return false;
             }
         }
+        // Similar colors alone are common in skyline photos. Require aligned details too.
+        self.edges_match(other, 40)
+    }
+
+    fn edges_match(&self, other: &Self, min_squared_percent: i64) -> bool {
         let overlap: i64 = self
             .edges
             .iter()
             .zip(&other.edges)
             .map(|(&a, &b)| i64::from(a) * i64::from(b))
             .sum();
-        // Similar colors alone are common in skyline photos. Require aligned details too.
-        overlap > 0 && 100 * overlap * overlap >= 40 * self.energy * other.energy
+        overlap > 0 && 100 * overlap * overlap >= min_squared_percent * self.energy * other.energy
     }
 }
 
@@ -145,7 +150,10 @@ impl Fingerprint {
         limits.max_image_height = Some(2048);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
-        let decoded = reader.decode().ok()?;
+        Some(Self::from_image(&reader.decode().ok()?))
+    }
+
+    fn from_image(decoded: &image::DynamicImage) -> Self {
         let pixels = decoded.to_luma8();
         let (width, height) = pixels.dimensions();
         let crops = [
@@ -200,7 +208,16 @@ impl Fingerprint {
                 }
             }
         }
-        Some(Self { hashes, views })
+        let bands = [(0, 42), (28, 72), (54, 100)].map(|(top, bottom)| {
+            let top = top * reduced.height() / 100;
+            let bottom = bottom * reduced.height() / 100;
+            let band = image::imageops::crop_imm(&reduced, 0, top, reduced.width(), bottom - top);
+            let thumbnail = image::imageops::resize(
+                &*band, VIEW_SIZE as u32, VIEW_SIZE as u32, image::imageops::FilterType::Triangle,
+            );
+            PhotoView::new(&thumbnail)
+        });
+        Self { hashes, views, bands }
     }
 
     pub fn matches(&self, other: &Self) -> bool {
@@ -223,6 +240,14 @@ impl Fingerprint {
                     .skip(NEAR_FULL_VIEWS)
                     .any(|a| a.matches(b))
             })
+    }
+
+    pub(crate) fn matches_with_overlay(&self, other: &Self) -> bool {
+        // Текст может заслонять одну из полос, а цветокоррекция — менять фон.
+        // Для очередности проверки достаточно совпадения деталей в двух полосах.
+        self.matches(other) || self.bands.iter().zip(&other.bands)
+            .filter(|(left, right)| left.edges_match(right, 64))
+            .count() >= 2
     }
 }
 
@@ -410,7 +435,7 @@ pub async fn review(
     }))
 }
 
-fn preview_client() -> Client {
+pub(crate) fn preview_client() -> Client {
     Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
@@ -440,23 +465,7 @@ async fn preview(
     {
         return Err(Error::bad("Превью с этого адреса не проверяем"));
     }
-    let mut response = http
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| Error::upstream("Фотобанк не отдал превью"))?;
-    let mut bytes = Vec::new();
-    while let Some(part) = response
-        .chunk()
-        .await
-        .map_err(|_| Error::upstream("Не удалось скачать превью"))?
-    {
-        if bytes.len() + part.len() > PREVIEW_BYTES {
-            return Err(Error::bad("Превью больше 2 МБ"));
-        }
-        bytes.extend_from_slice(&part);
-    }
+    let bytes = preview_bytes(http, url).await?;
     let (_, mime) = image_type(&bytes)?;
     tokio::task::spawn_blocking(move || {
         let hash = if fingerprint {
@@ -468,6 +477,49 @@ async fn preview(
     })
     .await
     .map_err(Error::internal)
+}
+
+/// Ссылка уже проверена по адресу админки. Уменьшаем копию для сравнения,
+/// чтобы отправлять модели превью и не хранить оригиналы в памяти сценария.
+pub(crate) async fn matching_preview(http: &Client, url: Url) -> Result<(String, Fingerprint)> {
+    let bytes = preview_bytes(http, url).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+            .map_err(Error::internal)?;
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().map_err(|_| Error::bad("Не удалось прочитать изображение"))?
+            .thumbnail(768, 768);
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode_image(&image)
+            .map_err(Error::internal)?;
+        Ok((format!("data:image/jpeg;base64,{}", base64(&jpeg)), Fingerprint::from_image(&image)))
+    }).await.map_err(Error::internal)?
+}
+
+async fn preview_bytes(http: &Client, url: Url) -> Result<Vec<u8>> {
+    let mut response = http
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| Error::upstream("Не удалось открыть превью"))?;
+    let mut bytes = Vec::new();
+    while let Some(part) = response
+        .chunk()
+        .await
+        .map_err(|_| Error::upstream("Не удалось скачать превью"))?
+    {
+        if bytes.len() + part.len() > PREVIEW_BYTES {
+            return Err(Error::bad("Превью больше 2 МБ"));
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Ok(bytes)
 }
 
 fn prompt(

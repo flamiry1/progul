@@ -398,7 +398,21 @@ pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.
 .flow-node.selected { border-color: var(--primary); box-shadow: 0 0 0 2px #a0442333; }
 .flow-node.done { border-color: #9db38c; }
 .flow-node.error { border-color: var(--danger); }
+.flow-node.issue-error { border-color: var(--danger); box-shadow: 0 0 0 2px #b63b2e26; }
+.flow-node.issue-warning { border-color: #d8a15f; box-shadow: 0 0 0 2px #d8a15f26; }
 .flow-node.running { border-color: #d8a15f; }
+.flow-node-dot.issue-error { background: var(--danger); }
+.flow-node-dot.issue-warning { background: #d8a15f; }
+.scenario-diagnostics { display: grid; gap: 6px; padding: 10px 12px; margin-bottom: 12px; border-radius: 9px; font-size: .86rem; }
+.scenario-diagnostics.error { border: 1px solid #f0d2cd; background: #fff1ee; color: #8c352c; }
+.scenario-diagnostics.warning { border: 1px solid #e7d1a8; background: #fffaf0; color: #7a521b; }
+.scenario-diagnostics ul { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+.scenario-diagnostics .link { color: inherit; font-weight: 700; text-decoration: underline; }
+.scenario-run-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.scenario-run-bar input { flex: 1 1 240px; max-width: 420px; min-height: 36px; padding: 6px 10px; font-size: .88rem; }
+.scenario-model-row { display: flex; align-items: center; gap: 6px; }
+.scenario-model-row > :first-child { flex: 1 1 auto; min-width: 0; }
+.scenario-csv-upload { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .flow-node-head { display: flex; align-items: center; gap: 7px; min-width: 0; border: 0; padding: 0; background: none; color: inherit; text-align: left; }
 .flow-node-head strong { font-size: .87rem; line-height: 1.2; min-width: 0; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .flow-node-icon { color: var(--primary); background: var(--accent-wash); border-radius: 6px; width: 24px; height: 24px; display: grid; place-items: center; flex-shrink: 0; }

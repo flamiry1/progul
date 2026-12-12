@@ -111,6 +111,19 @@ export type RunDetail = RunSummary & {
   steps: RunStep[];
 };
 
+export type Diagnostic = {
+  nodeId?: string;
+  severity: 'error' | 'warning';
+  message: string;
+};
+
+export type ScenarioTemplate = {
+  id: string;
+  name: string;
+  description: string;
+  graph: Graph;
+};
+
 export type ScenarioNodeData = {
   kind: string;
   title: string;
@@ -119,11 +132,15 @@ export type ScenarioNodeData = {
   config: Fields;
   status?: string;
   openPorts?: (string | null)[];
+  issue?: 'error' | 'warning';
+  issueText?: string;
 };
 
 export type ScenarioFlowNode = Node<ScenarioNodeData, 'scenario'>;
 
 export const defaultLimits: Limits = { steps: 40, minutes: 30 };
+export const MAX_LIMIT_STEPS = 1000;
+export const MAX_LIMIT_MINUTES = 10080;
 
 /** Переменные, которые «Устаревшие условия» кладут в конверт текущей программы. */
 export const AUDIT_VARS = ['auditStatus', 'auditCount', 'auditReason', 'auditEnd', 'auditQuote', 'auditUrl', 'auditError'];
@@ -152,10 +169,10 @@ export function toFlow(graph: Graph, specs: NodeSpec[]): ScenarioFlowNode[] {
       position: node.position ?? { x: 30, y: 40 + index * 130 },
       data: {
         kind: node.type,
-        title: node.type === 'source' || spec?.legacy ? spec?.title ?? 'Админка' : savedTitle || spec?.title || node.type,
-        summary: spec ? configSummary(spec, node.config) : '',
+        title: spec?.legacy ? spec?.title ?? 'Устаревший шаг' : savedTitle || spec?.title || node.type,
+        summary: spec ? configSummary(spec, node.config ?? {}) : '',
         icon: spec?.icon ?? 'inbox',
-        config: node.type === 'source' ? {} : node.type === 'program_each' ? {selection:'names',...node.config} : node.config ?? {},
+        config: node.type === 'program_each' ? {selection:'names',...node.config} : node.config ?? {},
       },
     };
   });
@@ -177,6 +194,9 @@ export function switchCases(config: Fields): string[] {
  * («Завершить»). Порядок совпадает с порядком веток на сервере.
  */
 export function nodePorts(kind: string, config: Fields): NodePort[] | null {
+  if (kind === 'program_each' && config.onError === 'branch') {
+    return [{ id:'program', label:'программа' }, { id:'error', label:'ошибка' }];
+  }
   if (kind === 'condition') return [{ id:'true', label:'да' }, { id:'false', label:'нет' }];
   if (kind === 'switch') {
     return [...switchCases(config).map((label, index) => ({ id:'case' + (index + 1), label })), { id:'default', label:'иначе' }];
@@ -185,13 +205,153 @@ export function nodePorts(kind: string, config: Fields): NodePort[] | null {
   return null;
 }
 
-/** Ранг ветки для обхода: да, нет, варианты по порядку, «иначе» последней. */
+/** Ранг ветки для обхода: да/программа, нет/ошибка, варианты по порядку, «иначе» последней. */
 function portRank(port?: string | null) {
-  if (!port || port === 'true') return 0;
-  if (port === 'false') return 1;
+  if (!port || port === 'true' || port === 'program') return 0;
+  if (port === 'false' || port === 'error') return 1;
   if (port === 'default') return 99;
   const index = /^case(\d+)$/.exec(port);
   return index ? Number(index[1]) : 50;
+}
+
+export function portLabel(port?: string | null) {
+  if (!port) return '';
+  if (port === 'true') return 'да';
+  if (port === 'false') return 'нет';
+  if (port === 'program') return 'программа';
+  if (port === 'error') return 'ошибка';
+  if (port === 'default') return 'иначе';
+  return port;
+}
+
+/** Автовыравнивание графа слева направо без наложения веток. */
+export function layoutGraph(nodes: ScenarioFlowNode[], edges: FlowEdge[]): ScenarioFlowNode[] {
+  if (!nodes.length) return nodes;
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const incoming = new Set(edges.map((edge) => edge.target));
+  const children = new Map<string, FlowEdge[]>();
+  for (const edge of edges) {
+    const list = children.get(edge.source) ?? [];
+    list.push(edge);
+    children.set(edge.source, list);
+  }
+  for (const list of children.values()) {
+    list.sort((left, right) => portRank(left.sourceHandle) - portRank(right.sourceHandle));
+  }
+  const roots = nodes.filter((node) => !incoming.has(node.id));
+  const starts = roots.length ? roots : [nodes[0]];
+  const placed = new Map<string, { x: number; y: number }>();
+  const visiting = new Set<string>();
+  const stepX = 280;
+  const stepY = 135;
+  let nextRow = 0;
+
+  function place(id: string, depth: number): number {
+    if (placed.has(id)) return placed.get(id)!.y;
+    if (visiting.has(id)) return 85 + nextRow * stepY;
+    visiting.add(id);
+    const exits = (children.get(id) ?? []).filter((edge) => byId.has(edge.target) && !visiting.has(edge.target));
+    let y: number;
+    if (!exits.length) {
+      y = 85 + nextRow * stepY;
+      nextRow += 1;
+    } else {
+      const ys = exits.map((edge) => place(edge.target, depth + 1));
+      y = Math.round((Math.min(...ys) + Math.max(...ys)) / 2);
+    }
+    visiting.delete(id);
+    placed.set(id, { x: 45 + depth * stepX, y });
+    return y;
+  }
+
+  for (const root of starts) {
+    place(root.id, 0);
+  }
+  for (const node of nodes) {
+    if (!placed.has(node.id)) place(node.id, 0);
+  }
+  return nodes.map((node) => ({ ...node, position: placed.get(node.id) ?? node.position }));
+}
+
+function splitCsvLine(line: string, delimiter: string): string[] {
+  const cells: string[] = [];
+  let current = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quoted) {
+      if (ch === '"' && line[i + 1] === '"') { current += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else current += ch;
+    } else if (ch === '"') {
+      quoted = true;
+    } else if (ch === delimiter) {
+      cells.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function normalizeProgramKind(raw: string): 'excursion' | 'tour' | null {
+  const text = raw.trim().toLowerCase();
+  if (text === 'excursion' || text.startsWith('экскурс')) return 'excursion';
+  if (text === 'tour' || text.startsWith('тур')) return 'tour';
+  return null;
+}
+
+function parseIdList(raw: string): number[] {
+  return [...raw.matchAll(/\d+/g)]
+    .map((match) => Number(match[0]))
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+}
+
+/** Разбирает CSV со списком программ (kind, id, photoIds/photoId) в JSON для program_each. */
+export function parseProgramIdsCsv(text: string): { kind: 'excursion' | 'tour'; id: number; photoIds?: number[] }[] {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) throw new Error('Файл CSV пуст.');
+  const delimiter = lines[0].includes(';') && !lines[0].includes(',') ? ';' : ',';
+  const rows = lines.map((line) => splitCsvLine(line, delimiter));
+  const first = rows[0].map((cell) => cell.toLowerCase());
+  const hasHeader = first.some((cell) =>
+    ['kind', 'type', 'тип', 'id', 'programid', 'program_id', 'photoid', 'photoids', 'photo_id', 'фото'].some((key) => cell.includes(key)),
+  );
+  let kindCol = 0;
+  let idCol = 1;
+  let photoCol = 2;
+  if (hasHeader) {
+    const find = (names: string[]) => first.findIndex((cell) => names.some((name) => cell === name || cell.includes(name)));
+    const foundKind = find(['kind', 'type', 'тип']);
+    const foundId = find(['programid', 'program_id', 'id']);
+    const foundPhoto = find(['photoids', 'photoid', 'photo_id', 'фото']);
+    if (foundKind >= 0) kindCol = foundKind;
+    if (foundId >= 0) idCol = foundId;
+    photoCol = foundPhoto;
+  }
+  const grouped = new Map<string, { kind: 'excursion' | 'tour'; id: number; photos: Set<number> }>();
+  for (const row of hasHeader ? rows.slice(1) : rows) {
+    const kind = normalizeProgramKind(row[kindCol] ?? '');
+    const id = Number((row[idCol] ?? '').trim());
+    if (!kind || !Number.isSafeInteger(id) || id <= 0) continue;
+    const key = kind + ':' + id;
+    let entry = grouped.get(key);
+    if (!entry) {
+      entry = { kind, id, photos: new Set<number>() };
+      grouped.set(key, entry);
+    }
+    if (photoCol >= 0 && row[photoCol]) {
+      for (const photoId of parseIdList(row[photoCol])) entry.photos.add(photoId);
+    }
+  }
+  if (!grouped.size) {
+    throw new Error('Не найдено строк с типом (excursion/tour или Экскурсия/Тур) и числовым ID.');
+  }
+  return [...grouped.values()].map(({ kind, id, photos }) => (
+    photos.size ? { kind, id, photoIds: [...photos] } : { kind, id }
+  ));
 }
 
 export type FlowEdge = {
